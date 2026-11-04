@@ -11,6 +11,9 @@ use crate::config::HexConfig;
 use crate::goals::GoalsDoc;
 use crate::patch::{path_matches_pattern, StorePatch};
 use crate::scene::SceneDef;
+use crate::soft::{
+    load_session_meta, resolve_roots, write_session_meta, SessionMeta, SoftSave,
+};
 use crate::transcript::{TranscriptBeat, TranscriptLog};
 
 #[derive(Debug, Error)]
@@ -69,12 +72,17 @@ pub enum WorldFileKind {
     Yaml,
 }
 
-/// On-disk campaign tree — source of truth.
+/// On-disk campaign — canon pack (read-only) + session save (writable).
 #[derive(Debug, Clone)]
 pub struct Campaign {
+    /// Workspace root that holds `canon/` and `saves/`, or a legacy single tree.
     pub root: PathBuf,
+    /// Drop-and-play pack. Play must not write here.
+    pub pack_root: PathBuf,
+    /// This playthrough. All soft scars and state live here.
+    pub save_root: PathBuf,
     pub config: HexConfig,
-    /// Body of `world.yaml` or `world.md`.
+    /// Canon world prose (`world.md` or legacy yaml body).
     pub world_md: String,
     pub world_kind: WorldFileKind,
     pub goals: GoalsDoc,
@@ -82,40 +90,71 @@ pub struct Campaign {
     pub actors: HashMap<String, ActorSheet>,
     pub state: CampaignState,
     pub transcript: TranscriptLog,
+    pub soft: SoftSave,
+    pub session: SessionMeta,
     pub dirty: bool,
 }
 
 impl Campaign {
+    /// Load a workspace (`canon/` + `saves/<session>/`) or a legacy single campaign folder.
     pub fn load(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        info!(path = %root.display(), "loading campaign");
+        let (pack_root, save_root) = resolve_roots(&root);
+        Self::load_pack_save(root, pack_root, save_root)
+    }
 
-        let config = if root.join("hex.toml").exists() {
-            let raw = fs::read_to_string(root.join("hex.toml"))?;
+    pub fn load_pack_save(
+        workspace: PathBuf,
+        pack_root: PathBuf,
+        save_root: PathBuf,
+    ) -> Result<Self> {
+        info!(
+            pack = %pack_root.display(),
+            save = %save_root.display(),
+            "loading campaign pack and save"
+        );
+
+        let config = if pack_root.join("hex.toml").exists() {
+            let raw = fs::read_to_string(pack_root.join("hex.toml"))?;
             toml::from_str(&raw)?
         } else {
             HexConfig::default()
         };
 
-        let (world_md, world_kind) = load_world_body(&root)?;
-        let goals = load_goals(&root)?;
-        let scenes = load_records(&root.join("scenes"), |scene: &SceneDef| scene.id.clone())?;
-        let actors = load_records(&root.join("actors"), |actor: &ActorSheet| actor.id.clone())?;
+        let (world_md, world_kind) = load_world_body(&pack_root)?;
+        let goals = load_goals(&pack_root)?;
+        let scenes = load_records(&pack_root.join("scenes"), |scene: &SceneDef| scene.id.clone())?;
+        let mut actors =
+            load_records(&pack_root.join("actors"), |actor: &ActorSheet| actor.id.clone())?;
 
-        let state = if root.join("state.json").exists() {
-            serde_json::from_str(&fs::read_to_string(root.join("state.json"))?)?
+        // Living sheets from the save override presets when present.
+        let sheet_actors =
+            load_records(&save_root.join("sheets"), |actor: &ActorSheet| actor.id.clone())?;
+        for (id, sheet) in sheet_actors {
+            actors.insert(id, sheet);
+        }
+
+        fs::create_dir_all(&save_root)?;
+        let session = load_session_meta(&save_root)?;
+
+        let state = if save_root.join("state.json").exists() {
+            serde_json::from_str(&fs::read_to_string(save_root.join("state.json"))?)?
         } else {
             CampaignState::default()
         };
 
-        let transcript = if root.join("transcript.jsonl").exists() {
-            load_transcript_jsonl(&root.join("transcript.jsonl"))?
+        let transcript = if save_root.join("transcript.jsonl").exists() {
+            load_transcript_jsonl(&save_root.join("transcript.jsonl"))?
         } else {
             TranscriptLog::default()
         };
 
+        let soft = SoftSave::load(&save_root)?;
+
         Ok(Self {
-            root,
+            root: workspace,
+            pack_root,
+            save_root,
             config,
             world_md,
             world_kind,
@@ -124,61 +163,51 @@ impl Campaign {
             actors,
             state,
             transcript,
+            soft,
+            session,
             dirty: false,
         })
     }
 
+    /// Path to authored secrets in the pack.
+    pub fn secrets_path(&self) -> PathBuf {
+        let yaml = self.pack_root.join("secrets.yaml");
+        if yaml.exists() {
+            yaml
+        } else {
+            self.pack_root.join("secrets.json")
+        }
+    }
+
+    /// Write only the session save. Canon pack stays untouched.
     pub fn save(&mut self) -> Result<()> {
-        fs::create_dir_all(&self.root)?;
-        fs::create_dir_all(self.root.join("scenes"))?;
-        fs::create_dir_all(self.root.join("actors"))?;
-        fs::create_dir_all(self.root.join("locks"))?;
-        fs::create_dir_all(self.root.join("snapshots"))?;
+        fs::create_dir_all(&self.save_root)?;
+        fs::create_dir_all(self.save_root.join("sheets"))?;
+        fs::create_dir_all(self.save_root.join("locks"))?;
+        fs::create_dir_all(self.save_root.join("snapshots"))?;
 
-        let config_toml = toml::to_string_pretty(&self.config).map_err(|e| {
-            StoreError::Json(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.to_string(),
-            )))
-        })?;
-        fs::write(self.root.join("hex.toml"), config_toml)?;
-
-        match self.world_kind {
-            WorldFileKind::Yaml => {
-                fs::write(self.root.join("world.yaml"), &self.world_md)?;
-                let _ = fs::remove_file(self.root.join("world.md"));
-            }
-            WorldFileKind::Markdown => {
-                fs::write(self.root.join("world.md"), &self.world_md)?;
-            }
-        }
-        write_yaml(&self.root.join("goals.yaml"), &self.goals)?;
-        let _ = fs::remove_file(self.root.join("goals.json"));
-
-        for scene in self.scenes.values() {
-            let path = self.root.join("scenes").join(format!("{}.yaml", scene.id));
-            write_yaml(&path, scene)?;
-            let _ = fs::remove_file(self.root.join("scenes").join(format!("{}.json", scene.id)));
-        }
+        write_session_meta(&self.save_root, &self.session)?;
 
         for actor in self.actors.values() {
-            let path = self.root.join("actors").join(format!("{}.yaml", actor.id));
-            write_yaml(&path, actor)?;
-            let _ = fs::remove_file(self.root.join("actors").join(format!("{}.json", actor.id)));
+            if actor.player_controllable || actor.id == "pc" {
+                let path = self.save_root.join("sheets").join(format!("{}.yaml", actor.id));
+                write_yaml(&path, actor)?;
+            }
         }
 
-        let state_tmp = self.root.join("state.json.tmp");
+        let state_tmp = self.save_root.join("state.json.tmp");
         fs::write(&state_tmp, serde_json::to_string_pretty(&self.state)?)?;
-        fs::rename(state_tmp, self.root.join("state.json"))?;
+        fs::rename(state_tmp, self.save_root.join("state.json"))?;
 
-        save_transcript_jsonl(&self.root.join("transcript.jsonl"), &self.transcript)?;
+        save_transcript_jsonl(&self.save_root.join("transcript.jsonl"), &self.transcript)?;
 
-        // Last commit snapshot for undo (Stage 1 minimal).
-        let snap = self.root.join("snapshots").join("last.json");
+        let snap = self.save_root.join("snapshots").join("last.json");
         fs::write(&snap, serde_json::to_string_pretty(&self.state)?)?;
 
+        self.soft.save(&self.save_root)?;
+
         self.dirty = false;
-        debug!(path = %self.root.display(), "campaign saved");
+        debug!(path = %self.save_root.display(), "session save written");
         Ok(())
     }
 
@@ -200,11 +229,13 @@ impl Campaign {
         self.dirty = true;
     }
 
-    /// Wipe progress: default scene/actor, empty runtime, empty transcript.
-    /// World docs and hex.toml are kept. PC name + chargen reset so a new game re-prompts.
+    /// Wipe progress: default scene/actor, empty runtime, empty transcript and soft scars.
+    /// Canon pack files are kept. PC name + chargen reset so a new game re-prompts.
     pub fn reset_progress(&mut self) {
         self.state = CampaignState::default();
         self.transcript = TranscriptLog::default();
+        self.soft = SoftSave::default();
+        self.soft.mark_dirty();
         if let Some(pc) = self.actors.get_mut("pc") {
             pc.name = "You".into();
             // Clear 5e sheet so character creator runs again.
@@ -467,6 +498,43 @@ mod tests {
     use crate::patch::StorePatch;
 
     #[test]
+    fn pack_save_split_does_not_write_canon() {
+        let root = std::env::temp_dir().join(format!("hexbee-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pack = root.join("canon");
+        let save = root.join("saves").join("default");
+        fs::create_dir_all(&pack).unwrap();
+        fs::create_dir_all(&save).unwrap();
+        fs::write(pack.join("world.md"), "# Pack\n\n## Hard facts\n- stay").unwrap();
+        fs::write(
+            pack.join("hex.toml"),
+            r#"id = "t"
+name = "T"
+version = "0.1.0"
+[[grants]]
+capability = "store.patch"
+kind = "grant"
+writable_paths = ["state.*", "runtime", "runtime.*"]
+"#,
+        )
+        .unwrap();
+        let mut campaign = Campaign::load(&root).unwrap();
+        campaign.state.current_scene = "main_hall".into();
+        campaign.soft.upsert_scene(crate::soft::SoftScene {
+            id: "main_hall".into(),
+            source: crate::soft::SoftSceneSource::Canon,
+            interests: vec![],
+        });
+        campaign.save().unwrap();
+        assert!(save.join("state.json").exists());
+        assert!(save.join("scenes").join("main_hall.yaml").exists());
+        assert!(!pack.join("state.json").exists());
+        let world_after = fs::read_to_string(pack.join("world.md")).unwrap();
+        assert!(world_after.contains("# Pack"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn round_trip_state() {
         let dir = std::env::temp_dir().join(format!("hexbee-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -474,6 +542,8 @@ mod tests {
 
         let mut campaign = Campaign {
             root: dir.clone(),
+            pack_root: dir.clone(),
+            save_root: dir.clone(),
             config: HexConfig::default(),
             world_md: "# Test".into(),
             world_kind: WorldFileKind::Markdown,
@@ -489,6 +559,8 @@ mod tests {
                 runtime: serde_json::json!({"hp": 10}),
             },
             transcript: TranscriptLog::default(),
+            soft: SoftSave::default(),
+            session: SessionMeta::default(),
             dirty: true,
         };
 
@@ -503,18 +575,7 @@ mod tests {
 
     #[test]
     fn apply_patch_state() {
-        let mut campaign = Campaign {
-            root: PathBuf::from("/tmp/unused"),
-            config: HexConfig::default(),
-            world_md: String::new(),
-            world_kind: WorldFileKind::Markdown,
-            goals: GoalsDoc { goals: vec![] },
-            scenes: HashMap::new(),
-            actors: HashMap::new(),
-            state: CampaignState::default(),
-            transcript: TranscriptLog::default(),
-            dirty: false,
-        };
+        let mut campaign = empty_campaign();
         let writable = campaign.writable_paths();
         campaign
             .apply_patches(
@@ -523,6 +584,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(campaign.state.current_scene, "main_hall");
+    }
+
+    fn empty_campaign() -> Campaign {
+        Campaign {
+            root: PathBuf::from("/tmp/unused"),
+            pack_root: PathBuf::from("/tmp/unused"),
+            save_root: PathBuf::from("/tmp/unused"),
+            config: HexConfig::default(),
+            world_md: String::new(),
+            world_kind: WorldFileKind::Markdown,
+            goals: GoalsDoc { goals: vec![] },
+            scenes: HashMap::new(),
+            actors: HashMap::new(),
+            state: CampaignState::default(),
+            transcript: TranscriptLog::default(),
+            soft: SoftSave::default(),
+            session: SessionMeta::default(),
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn reset_clears_soft_scars_not_pack() {
+        let root = std::env::temp_dir().join(format!("hexbee-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pack = root.join("canon");
+        let save = root.join("saves").join("default");
+        fs::create_dir_all(&pack).unwrap();
+        fs::create_dir_all(&save).unwrap();
+        fs::write(pack.join("world.md"), "# Pack\n\n## Hard facts\n- stay").unwrap();
+        fs::write(
+            pack.join("hex.toml"),
+            r#"id = "t"
+name = "T"
+version = "0.1.0"
+[[grants]]
+capability = "store.patch"
+kind = "grant"
+writable_paths = ["state.*", "runtime", "runtime.*"]
+"#,
+        )
+        .unwrap();
+        let mut campaign = Campaign::load(&root).unwrap();
+        campaign.soft.upsert_entity(crate::soft::SoftEntity {
+            id: "stool".into(),
+            scene: "main_hall".into(),
+            kind: crate::soft::SoftInterestKind::Object,
+            label: "broken stool".into(),
+            stats: Default::default(),
+            flags: vec!["broken".into()],
+        });
+        campaign.save().unwrap();
+        assert!(save.join("entities").join("main_hall__stool.yaml").exists());
+        campaign.reset_progress();
+        campaign.save().unwrap();
+        assert!(campaign.soft.entities.is_empty());
+        assert!(campaign.soft.scenes.is_empty());
+        assert!(!save.join("entities").join("main_hall__stool.yaml").exists());
+        assert!(fs::read_to_string(pack.join("world.md"))
+            .unwrap()
+            .contains("# Pack"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -548,32 +671,24 @@ mod tests {
                 taboos: vec![],
             },
         );
-        let mut campaign = Campaign {
-            root: PathBuf::from("/tmp/unused"),
-            config: HexConfig::default(),
-            world_md: String::new(),
-            world_kind: WorldFileKind::Markdown,
-            goals: GoalsDoc { goals: vec![] },
-            scenes: HashMap::new(),
-            actors,
-            state: CampaignState {
-                current_scene: "main_hall".into(),
-                current_actor: "sally".into(),
-                continue_budget: 1,
-                rng_seed: Some(1),
-                clock: 9,
-                runtime: serde_json::json!({"player":{"hp":0}}),
-            },
-            transcript: TranscriptLog {
-                beats: vec![TranscriptBeat {
-                    actor_id: "pc".into(),
-                    intent_kind: "action".into(),
-                    raw: "look".into(),
-                    narration: None,
-                    organ_trace: vec![],
-                }],
-            },
-            dirty: false,
+        let mut campaign = empty_campaign();
+        campaign.actors = actors;
+        campaign.state = CampaignState {
+            current_scene: "main_hall".into(),
+            current_actor: "sally".into(),
+            continue_budget: 1,
+            rng_seed: Some(1),
+            clock: 9,
+            runtime: serde_json::json!({"player":{"hp":0}}),
+        };
+        campaign.transcript = TranscriptLog {
+            beats: vec![TranscriptBeat {
+                actor_id: "pc".into(),
+                intent_kind: "action".into(),
+                raw: "look".into(),
+                narration: None,
+                organ_trace: vec![],
+            }],
         };
         campaign.reset_progress();
         assert_eq!(campaign.state.current_scene, "outside");
@@ -596,18 +711,7 @@ mod tests {
 
     #[test]
     fn deny_forbidden_patch() {
-        let mut campaign = Campaign {
-            root: PathBuf::from("/tmp/unused"),
-            config: HexConfig::default(),
-            world_md: String::new(),
-            world_kind: WorldFileKind::Markdown,
-            goals: GoalsDoc { goals: vec![] },
-            scenes: HashMap::new(),
-            actors: HashMap::new(),
-            state: CampaignState::default(),
-            transcript: TranscriptLog::default(),
-            dirty: false,
-        };
+        let mut campaign = empty_campaign();
         let writable = campaign.writable_paths();
         let err = campaign
             .apply_patches(

@@ -1,0 +1,18 @@
+id: mend_wounds
+label: mend wounds
+weapon: false
+use_ammo: true
+charges: 2
+reloadable: false
+range_bands: [here, near]
+school: healing
+skill: school:healing
+combat_description: "Warm light knits flesh."
+spend: charge
+school_stats:
+  kind: healing
+  tend_quality: 100
+  stops_bleed: true
+  clears_flags: []
+  targets: any
+  cooldown: 1

@@ -44,10 +44,15 @@ impl LlmClient for FakeLlm {
         self.complete(system, user)
     }
 
+    fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
+        self
+    }
+
     fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
         Box::pin(async move {
             LlmStatus::Online {
                 model: "fake".into(),
+                running: Some("fake".into()),
             }
         })
     }

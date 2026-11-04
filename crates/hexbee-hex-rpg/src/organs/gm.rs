@@ -36,13 +36,31 @@ fn check_complete(when: &str, runtime: &serde_json::Value) -> bool {
         if key.contains("==") {
             let parts: Vec<&str> = key.split("==").map(|s| s.trim()).collect();
             if parts.len() == 2 {
-                return runtime.get(parts[0]).and_then(|v| v.as_str()) == Some(parts[1]);
+                return runtime_get_str(runtime, parts[0]).as_deref() == Some(parts[1]);
             }
         }
-        return runtime
-            .get(key)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        return runtime_get_bool(runtime, key);
     }
     false
+}
+
+fn runtime_pointer<'a>(runtime: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if key.contains('.') {
+        let mut cur = runtime;
+        for part in key.split('.') {
+            cur = cur.get(part)?;
+        }
+        return Some(cur);
+    }
+    runtime.get(key).or_else(|| runtime.get("player").and_then(|p| p.get(key)))
+}
+
+fn runtime_get_bool(runtime: &serde_json::Value, key: &str) -> bool {
+    runtime_pointer(runtime, key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn runtime_get_str(runtime: &serde_json::Value, key: &str) -> Option<String> {
+    runtime_pointer(runtime, key).and_then(|v| v.as_str().map(str::to_string))
 }

@@ -16,6 +16,8 @@ pub struct TurnOutput {
     pub ended: bool,
     /// Campaign progress was wiped; rebuild UI / hex in-memory state.
     pub reset: bool,
+    /// Clear the feed and wait for space before the next seat sees the board.
+    pub fog_gate: bool,
 }
 
 pub struct Kernel {
@@ -25,6 +27,8 @@ pub struct Kernel {
     pub hex: Option<Box<dyn HexModule>>,
     /// Last known LLM reachability (refreshed via [`Self::refresh_ai_status`]).
     ai_status: LlmStatus,
+    /// Shell waiting for New / Continue / Load after Play RPG.
+    awaiting_scenario_menu: bool,
 }
 
 impl Kernel {
@@ -37,6 +41,40 @@ impl Kernel {
             ai_status: LlmStatus::Offline {
                 detail: "not probed yet".into(),
             },
+            awaiting_scenario_menu: false,
+        }
+    }
+
+    pub fn awaiting_scenario_menu(&self) -> bool {
+        self.awaiting_scenario_menu
+    }
+
+    pub fn scenario_menu_lines() -> Vec<String> {
+        vec![
+            "📜 RPG scenarios".into(),
+            "  1) Continue — resume the bundled tavern save".into(),
+            "  2) New — fresh Tavern".into(),
+            "  3) Load — type: load <campaign-path>".into(),
+            "  4) Options — type: options".into(),
+            "Reply with continue, new, 1–4, or play tavern.".into(),
+        ]
+    }
+
+    /// CLI helper after a menu pick: `"continue" | "new" | None`.
+    pub fn consume_scenario_boot(&mut self, lower: &str) -> Option<&'static str> {
+        if !self.awaiting_scenario_menu {
+            return None;
+        }
+        match lower.trim() {
+            "1" | "continue" | "c" => {
+                self.awaiting_scenario_menu = false;
+                Some("continue")
+            }
+            "2" | "new" | "n" | "new tavern" => {
+                self.awaiting_scenario_menu = false;
+                Some("new")
+            }
+            _ => None,
         }
     }
 
@@ -49,7 +87,9 @@ impl Kernel {
             Some(client) => block_on_llm_probe(client),
         };
         match &self.ai_status {
-            LlmStatus::Online { model } => info!(%model, "ai online"),
+            LlmStatus::Online { model, running } => {
+                info!(%model, running = ?running, "ai online")
+            }
             LlmStatus::Offline { detail } => warn!(%detail, "ai offline"),
         }
     }
@@ -112,7 +152,8 @@ impl Kernel {
                 quit: false,
                 ended: false,
                 reset: false,
-            });
+            fog_gate: false,
+        });
         }
 
         // Shell-level routing when no hex active.
@@ -137,44 +178,139 @@ impl Kernel {
 
     fn run_shell_turn(&mut self, input: &str, _llm: Option<&dyn LlmClient>) -> Result<TurnOutput> {
         let lower = input.to_lowercase();
+        if self.awaiting_scenario_menu {
+            return self.resolve_scenario_menu(&lower);
+        }
         if let Some(route) = shell_route(input, &lower) {
             match route {
-                ShellRoute::PlayHex(_) => {
+                ShellRoute::ScenarioMenu => {
+                    self.awaiting_scenario_menu = true;
                     return Ok(TurnOutput {
-                        lines: vec!["🎮 Starting tavern hex — use `play tavern` handler in CLI.".into()],
+                        lines: Self::scenario_menu_lines(),
                         quit: false,
                         ended: false,
                         reset: false,
+                        fog_gate: false,
+                    });
+                }
+                ShellRoute::PlayHex(_) => {
+                    self.awaiting_scenario_menu = false;
+                    return Ok(TurnOutput {
+                        lines: vec![
+                            "🎮 Starting tavern hex — use `play tavern` handler in CLI.".into(),
+                        ],
+                        quit: false,
+                        ended: false,
+                        reset: false,
+                        fog_gate: false,
                     });
                 }
                 ShellRoute::LoadCampaign(path) => {
+                    self.awaiting_scenario_menu = false;
                     return Ok(TurnOutput {
                         lines: vec![format!("Load campaign at `{path}` via CLI bootstrap.")],
                         quit: false,
                         ended: false,
                         reset: false,
+                        fog_gate: false,
                     });
                 }
-                ShellRoute::KernelCommand(intent) => return self.run_command(&intent, None),
+                ShellRoute::KernelCommand(intent) => {
+                    self.awaiting_scenario_menu = false;
+                    return self.run_command(&intent, None);
+                }
                 ShellRoute::Chat => {
                     return Ok(TurnOutput {
                         lines: vec![
-                            "🎮 Available: Tavern RPG — say Play Tavern.".into(),
+                            "🎮 Available: Tavern RPG — say Play RPG or Play Tavern.".into(),
                         ],
                         quit: false,
                         ended: false,
                         reset: false,
+                        fog_gate: false,
                     });
                 }
             }
         }
 
         Ok(TurnOutput {
-            lines: vec!["Say Play Tavern to begin, or `load <path>`. Type `reset` to wipe saves.".into()],
+            lines: vec![
+                "Say Play RPG for scenarios, Play Tavern to jump in, or `load <path>`.".into(),
+            ],
             quit: false,
             ended: false,
             reset: false,
+            fog_gate: false,
         })
+    }
+
+    fn resolve_scenario_menu(&mut self, lower: &str) -> Result<TurnOutput> {
+        let choice = lower.trim();
+        match choice {
+            "1" | "continue" | "c" => {
+                self.awaiting_scenario_menu = false;
+                Ok(TurnOutput {
+                    lines: vec![
+                        "▶️ Continue — CLI should resume the bundled tavern save (`play tavern` / continue)."
+                            .into(),
+                    ],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                })
+            }
+            "2" | "new" | "n" | "new tavern" => {
+                self.awaiting_scenario_menu = false;
+                Ok(TurnOutput {
+                    lines: vec![
+                        "🆕 New Tavern — CLI should reset then `play tavern`.".into(),
+                    ],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                })
+            }
+            "3" | "load" => {
+                Ok(TurnOutput {
+                    lines: vec!["Type: load <campaign-path>".into()],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                })
+            }
+            "4" | "options" => {
+                self.awaiting_scenario_menu = false;
+                self.run_command(&Intent::command("options", "operator"), None)
+            }
+            "cancel" | "back" | "q" => {
+                self.awaiting_scenario_menu = false;
+                Ok(TurnOutput {
+                    lines: vec!["Cancelled scenario pick.".into()],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                })
+            }
+            _ if shell_route(choice, choice).is_some() => {
+                self.awaiting_scenario_menu = false;
+                self.run_shell_turn(choice, None)
+            }
+            _ => Ok(TurnOutput {
+                lines: {
+                    let mut v = vec!["❓ Pick continue, new, load, or options.".into()];
+                    v.extend(Self::scenario_menu_lines());
+                    v
+                },
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+            }),
+        }
     }
 
     fn run_command(&mut self, intent: &Intent, llm: Option<&dyn LlmClient>) -> Result<TurnOutput> {
@@ -191,7 +327,8 @@ impl Kernel {
                     quit: true,
                     ended: false,
                     reset: false,
-                });
+            fog_gate: false,
+        });
             }
             if matches!(cmd, KernelCommand::Help) {
                 return Ok(TurnOutput {
@@ -199,7 +336,8 @@ impl Kernel {
                     quit: false,
                     ended: false,
                     reset: false,
-                });
+            fog_gate: false,
+        });
             }
             if matches!(cmd, KernelCommand::Reset) {
                 // No loaded session — CLI should wipe the bundled campaign.
@@ -207,15 +345,17 @@ impl Kernel {
                     lines: vec!["🔄 No active session — reset the bundled campaign from the shell.".into()],
                     quit: false,
                     ended: false,
-                    reset: true,
-                });
+            reset: true,
+            fog_gate: false,
+        });
             }
             return Ok(TurnOutput {
                 lines: vec!["No active campaign.".into()],
                 quit: false,
                 ended: false,
                 reset: false,
-            });
+            fog_gate: false,
+        });
         };
 
         let gate = self
@@ -232,7 +372,8 @@ impl Kernel {
                         quit: false,
                         ended: false,
                         reset: false,
-                    });
+            fog_gate: false,
+        });
                 }
             }
         }
@@ -244,13 +385,15 @@ impl Kernel {
                 quit: false,
                 ended: false,
                 reset: false,
-            }),
+            fog_gate: false,
+        }),
             CommandResult::Save => Ok(TurnOutput {
                 lines: vec!["💾 Campaign saved.".into()],
                 quit: false,
                 ended: false,
                 reset: false,
-            }),
+            fog_gate: false,
+        }),
             CommandResult::Quit => {
                 if campaign.dirty {
                     if let Err(e) = campaign.save() {
@@ -262,7 +405,8 @@ impl Kernel {
                     quit: true,
                     ended: false,
                     reset: false,
-                })
+            fog_gate: false,
+        })
             }
             CommandResult::Reset => {
                 if let Some(campaign) = self.campaign.as_ref() {
@@ -276,15 +420,17 @@ impl Kernel {
                     ],
                     quit: false,
                     ended: false,
-                    reset: true,
-                })
+            reset: true,
+            fog_gate: false,
+        })
             }
             CommandResult::NoOp => Ok(TurnOutput {
                 lines: vec![],
                 quit: false,
                 ended: false,
                 reset: false,
-            }),
+            fog_gate: false,
+        }),
         }
     }
 
@@ -349,6 +495,7 @@ impl Kernel {
             quit: false,
             ended,
             reset: false,
+            fog_gate: output.fog_gate,
         }))
     }
 
@@ -415,6 +562,7 @@ impl Kernel {
             quit: false,
             ended,
             reset: false,
+            fog_gate: output.fog_gate,
         })
     }
 
@@ -638,5 +786,17 @@ mod tests {
         assert!(k.ai_online());
         assert_eq!(k.board_title("Tavern RPG"), "Tavern RPG");
         assert!(k.llm_if_online(Some(&llm as &dyn LlmClient)).is_some());
+    }
+
+    #[test]
+    fn play_rpg_opens_scenario_menu() {
+        let mut k = Kernel::new(Config::default());
+        let out = k.run_turn("play rpg", None).expect("turn");
+        assert!(k.awaiting_scenario_menu());
+        assert!(out.lines.iter().any(|l| l.contains("Continue")));
+        assert!(out.lines.iter().any(|l| l.contains("New")));
+        let pick = k.run_turn("new", None).expect("pick");
+        assert!(!k.awaiting_scenario_menu());
+        assert!(pick.lines.iter().any(|l| l.contains("New Tavern") || l.contains("🆕")));
     }
 }

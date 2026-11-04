@@ -1,6 +1,7 @@
 //! Player vocabulary shim — delegates to [`crate::lexicon::Lexicon`].
 
 use crate::lexicon::Lexicon;
+use crate::state::NpcId;
 
 /// Canonical NPC keys scanned in player lines (after normalize).
 pub const NPC_KEYS: &[&str] = &["dewr", "sally", "groll", "dremis", "goblin", "patron"];
@@ -18,9 +19,9 @@ pub fn resolve_npc_alias(token: &str) -> Option<&'static str> {
     match bare {
         "goblin" => Some("goblin"),
         "dewr" => Some("dewr"),
-        "sally" => Some("sally"),
-        "groll" => Some("groll"),
-        "dremis" => Some("dremis"),
+        "sally" | "wench" => Some("sally"),
+        "groll" | "dragon" | "newt" => Some("groll"),
+        "dremis" | "warlord" | "knight" => Some("dremis"),
         "patron" => Some("patron"),
         _ => None,
     }
@@ -32,6 +33,18 @@ pub fn extract_npc_targets(input: &str) -> Vec<String> {
     for name in NPC_KEYS {
         if lower.contains(name) && !out.iter().any(|n: &String| n == name) {
             out.push((*name).into());
+        }
+    }
+    // Aliases / epithet tokens (`dragon`, `newt`, …) via NpcId::parse.
+    for tok in lower.split(|c: char| !c.is_alphanumeric()) {
+        if tok.len() < 3 {
+            continue;
+        }
+        if let Some(id) = NpcId::parse(tok) {
+            let slug = id.slug().to_string();
+            if !out.iter().any(|n| n == &slug) {
+                out.push(slug);
+            }
         }
     }
     out

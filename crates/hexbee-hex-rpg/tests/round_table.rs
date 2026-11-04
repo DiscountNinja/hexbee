@@ -33,8 +33,9 @@ fn play(hex: &mut TavernHex, campaign: &mut Campaign, actor: &str, raw: &str) ->
 
 #[tokio::test(flavor = "multi_thread")]
 async fn solo_spending_action_closes_the_round() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_campaign_dir()).unwrap();
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
     let mut hex = TavernHex::new(&campaign);
+    hex.game.world.situation.clock_beats = 0;
     let seats = campaign
         .controllable_actors()
         .into_iter()
@@ -54,13 +55,14 @@ async fn solo_spending_action_closes_the_round() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_seats_wait_until_both_have_gone() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_campaign_dir()).unwrap();
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
     let mut mira = campaign.actors.get("pc").unwrap().clone();
     mira.id = "mira".into();
     mira.name = "Mira".into();
     mira.player_controllable = true;
     campaign.actors.insert("mira".into(), mira);
     let mut hex = TavernHex::new(&campaign);
+    hex.game.world.situation.clock_beats = 0;
 
     let first = play(&mut hex, &mut campaign, "pc", "sit down");
     assert!(
@@ -83,8 +85,9 @@ async fn two_seats_wait_until_both_have_gone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn look_does_not_spend_the_turn() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_campaign_dir()).unwrap();
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
     let mut hex = TavernHex::new(&campaign);
+    hex.game.world.situation.clock_beats = 0;
     let lines = play(&mut hex, &mut campaign, "pc", "look around");
     assert!(
         lines.iter().all(|l| l != "— round —"),
@@ -93,4 +96,51 @@ async fn look_does_not_spend_the_turn() {
     assert!(hex.game.world.round_gone.is_empty());
     assert_eq!(hex.game.world.situation.clock_beats, 0);
     assert_eq!(campaign.state.current_actor, "pc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opaque_command_does_not_spend_or_summon_npc() {
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
+    let mut hex = TavernHex::new(&campaign);
+    hex.game.world.location = hexbee_hex_rpg::Location::MainHall;
+    hex.game.world.player.dewr_scam_cleared = true;
+    hex.game.world.situation.clock_beats = 0;
+    let lines = play(&mut hex, &mut campaign, "pc", "ls");
+    let text = lines.join("\n");
+    assert!(
+        text.contains("doesn't understand"),
+        "expected unknown reply, got {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|l| l != "— round —"),
+        "opaque must not close the round, got {lines:?}"
+    );
+    assert!(
+        !text.contains('💬'),
+        "opaque must not invent NPC dialogue, got {lines:?}"
+    );
+    assert_eq!(hex.game.world.situation.clock_beats, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn round_close_is_narrator_spotlight_not_npc_speech() {
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
+    let mut hex = TavernHex::new(&campaign);
+    hex.game.world.location = hexbee_hex_rpg::Location::MainHall;
+    hex.game.world.player.dewr_scam_cleared = true;
+    hex.game.world.player.has_password = false;
+    let lines = play(&mut hex, &mut campaign, "pc", "sit down");
+    let text = lines.join("\n");
+    assert!(
+        lines.iter().any(|l| l == "— round —"),
+        "spend should close the round, got {lines:?}"
+    );
+    assert!(
+        !text.contains('💬'),
+        "round must not invent NPC dialogue, got {lines:?}"
+    );
+    assert!(
+        text.contains("cloaked figure") || text.contains("holds for a breath"),
+        "expected Narrator spotlight or hold, got {lines:?}"
+    );
 }

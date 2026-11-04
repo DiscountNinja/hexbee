@@ -7,6 +7,8 @@ use crate::intent::{Intent, IntentKind};
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellRoute {
     PlayHex(String),
+    /// Show New / Continue / Load / Options before starting a hex.
+    ScenarioMenu,
     LoadCampaign(String),
     KernelCommand(Intent),
     Chat,
@@ -35,6 +37,7 @@ const KERNEL_COMMANDS: &[&str] = &[
     "metrics",
     "stats",
     "dict",
+    "debug",
 ];
 
 /// Rule-first interpreter (design doc §9).
@@ -49,9 +52,9 @@ pub fn classify_line(input: &str, current_actor: &str, in_hex: bool) -> Intent {
     if !in_hex {
         if let Some(route) = shell_route(trimmed, &lower) {
             return match route {
-                ShellRoute::PlayHex(_) | ShellRoute::LoadCampaign(_) => {
-                    Intent::command(trimmed, current_actor)
-                }
+                ShellRoute::PlayHex(_)
+                | ShellRoute::LoadCampaign(_)
+                | ShellRoute::ScenarioMenu => Intent::command(trimmed, current_actor),
                 ShellRoute::KernelCommand(i) => i,
                 ShellRoute::Chat => Intent {
                     kind: IntentKind::Ambiguous,
@@ -119,6 +122,9 @@ pub fn classify_line(input: &str, current_actor: &str, in_hex: bool) -> Intent {
 }
 
 pub fn shell_route(input: &str, lower: &str) -> Option<ShellRoute> {
+    if wants_scenario_menu(lower) {
+        return Some(ShellRoute::ScenarioMenu);
+    }
     if let Some(id) = play_hex_id(lower) {
         return Some(ShellRoute::PlayHex(id.into()));
     }
@@ -135,6 +141,23 @@ pub fn shell_route(input: &str, lower: &str) -> Option<ShellRoute> {
         return Some(ShellRoute::Chat);
     }
     None
+}
+
+fn wants_scenario_menu(lower: &str) -> bool {
+    matches!(
+        lower,
+        "play rpg"
+            | "play an rpg"
+            | "play the rpg"
+            | "let's play an rpg"
+            | "lets play an rpg"
+            | "play game"
+            | "play a game"
+            | "play the game"
+            | "start rpg"
+            | "scenarios"
+            | "scenario"
+    ) || lower == "play"
 }
 
 fn rule_kernel_command(input: &str, lower: &str, actor: &str) -> Option<Intent> {
@@ -170,20 +193,10 @@ fn play_hex_id(lower: &str) -> Option<&'static str> {
     const TAVERN: &[&str] = &[
         "play tavern",
         "play the tavern",
-        "let's play an rpg",
-        "lets play an rpg",
-        "play an rpg",
-        "play rpg",
-        "play game",
-        "play a game",
-        "play the game",
-        "start rpg",
         "start tavern",
-        "start game",
+        "new tavern",
+        "continue tavern",
     ];
-    if matches!(lower, "play" | "play gmae" | "play gaem" | "playgame") {
-        return Some("tavern");
-    }
     if TAVERN.iter().any(|p| lower.contains(p)) {
         return Some("tavern");
     }

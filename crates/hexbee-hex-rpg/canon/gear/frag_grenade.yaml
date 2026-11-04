@@ -1,0 +1,20 @@
+id: frag_grenade
+label: frag grenade
+weapon: true
+use_ammo: true
+charges: 1
+reloadable: false
+range_bands: [near, mid]
+school: destruction
+skill: weapon:thrown
+combat_description: "The grenade bursts — shrapnel fills the blast."
+spend: charge
+school_stats:
+  kind: destruction
+  damage_type: avulsion
+  dice: d12
+  bolts: 1
+  projectile: none
+  aoe: true
+  aoe_band: near
+  location_rolls: 2

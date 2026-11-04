@@ -1,0 +1,9 @@
+id: kitty
+scene: main_hall
+kind: creature
+label: sleeping kitty by the fireplace
+stats:
+  attitude_band: friendly
+flags:
+- noticed
+- purring

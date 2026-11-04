@@ -169,7 +169,7 @@ flowchart TD
 | Interpreter | Classify the line and destination | Intent JSON | Change the world |
 | GM | Track module goals and story completion | Goal status, next pressure | Narrate or roll outcomes |
 | Director | Control the current scene beat | Beat plan, focus, cuts | Invent items or kills |
-| Narrator | Describe committed events and connect the scene | Prose only | Make mechanical calls |
+| Narrator | Describe committed events and connect the scene (after every spending/mundane action: PC + scene + involved cards and locked outcomes; no prose re-judge) | Prose only | Make mechanical calls |
 | Actor | Speak / act in character from a sheet | Utterance + proposed gesture | Edit the sheet |
 | Judge | Capability / legitimacy when rules are soft | Score + tags, no prose | Apply effects |
 | Extractor | Pull fields from a long organ dump when needed | Patch JSON | Invent keys |
@@ -209,7 +209,7 @@ Split the module into three layers or the hex will write itself.
 5. **Clarify gate** — kernel-only question when ambiguity could change the store or spend a check (see §6.5). One ask per line; never chain clarify → Purpose → clarify.
 6. **Promote later** — repeated off-script pokes become new rows in `secrets.yaml`; the model does not author them mid-scene.
 
-Check pipeline: bind → locks → DC (base + store modifiers) → d20 + skill → **canon apply** (authored) + **situation knobs** (generic) → **NPC Actor** flavors the player’s exact words (LLM paints only).
+Check pipeline: bind → locks → DC (base + store modifiers) → d20 + skill → **canon apply** (authored) + **situation knobs** (generic) → **two presentation beats**: player utterance then **NPC Actor** reply. Authored speech (`say to X: …`, quotes) is shown as typed with no PC Actor call; bare `talk to X` invents a short player line first. The NPC answers that utterance only — never the raw command as their spoken text.
 
 #### 6.5 Clarify gate (kernel only)
 
@@ -415,10 +415,12 @@ This is the structure that stops Kamehameha-as-I-win.
 7. Effects are a list of store patches: wound, flag, inventory move, scene change.
 8. Capability gate checks writable paths.
 9. **Director** receives the committed patches and chooses the next beat (including whether an NPC answers).
-10. **Narrator** receives patches + beat and writes prose. Narrator does not add new patches.
+10. **Narrator** receives patches + beat and writes prose. Narrator does not add new patches. On spending and mundane acts (sit, pet, shove, attack, …) this runs after commit with a PC card slice, scene facts, any involved NPC cards, and locked outcomes; talk speech stays on Actor. Narrator prose is not re-checked in v1.
 11. If speech was the intent, **Actor** runs **after** the legality gate passes — never before.
 
 A player line is also read as a verb and a kind before that pipeline runs. The verb is `ask`, `look`, `talk`, or `act`. The kind is `character`, `creature`, `object`, or `place`. The program searches only that pile. Ask and look answer from it. Talk uses a voice when that entry has one. An action names an ability — Strength, Dexterity, Constitution, Intelligence, Wisdom, or Charisma — and the program rolls `d20 + modifier` against a DC in the local band. Constitution is a raw ability check. An authored secret keeps its own skill. The roll does not grant loot or finish the module.
+
+**Scene list bind.** After exact rules and lexicon miss (and the line is not an opaque free command), one **SceneBind** organ classifies the line against a program-built closed candidate list for this location: visible quest NPCs, soft interests (creatures/objects/places), and a synthetic `room` entry. It returns only `action` (`ask|look|talk|act`), a `target` id from that list or null, and a confidence. The program rejects unknown actions or ids (reprompt, then miss). Epithets such as “cloaked figure” or “dragon newt” resolve to canonical ids here; slang tables are not the primary source of truth for who/what. Bare `look`, inventory, sheet, help, dict, price, and opaque shell tokens stay rule-first and never call SceneBind. SceneBind does not decide loot, DC, success, or dialogue.
 
 ---
 
@@ -438,9 +440,9 @@ The kernel records whose line it was on the transcript. Networked multiplayer is
 
 ## 13. Turn and continue policy
 
-A spending line resolves immediately: rules, check, and narration, then yield. Look, inventory, sheet, price, dict, help, and a clarify question answer in place and do not spend the turn. `next` passes the seat without an action and counts as having gone.
+A spending line resolves immediately: rules, check, and narration, then yield. Look, inventory, sheet, price, dict, help, and a clarify question answer in place and do not spend the turn. Opaque lines with no usable game intent (`ls`, `cash`, and similar) get an explicit do-not-understand reply and also do not spend the turn. Lines that pack more than one move or action (joined by `and` when both sides are verbish, `then`, `;`, and similar) get a separate kernel reply — only one command per turn — and also do not spend; the program does not split and run the clauses. `next` passes the seat without an action and counts as having gone.
 
-When every seated player has gone, the round closes. One present NPC may speak or shift attitude or heat from the committed outcomes. That phase cannot grant loot, move the party, or finish a goal. The clock ticks once, the table clears, and the first seat is prompted. With one seated player, the NPC phase follows every spending action.
+When every seated player has gone, the round closes. The Narrator paints the goal spotlight as scene atmosphere (second person, no quoted NPC speech). Characters speak only when the spending line’s talk or act path addresses or involves them — not as a free round speaker. That phase cannot grant loot, move the party, or finish a goal. The clock ticks once, the table clears, and the first seat is prompted. With one seated player, the Narrator round beat follows every spending action.
 
 Director may request a continue (NPC reply, environmental tick) up to a small budget in `options` (start at 1). Each continue still validates and can be halted with any human keystroke or a failed parity check. Unbounded simulation is a later experiment, not v1 behavior.
 
@@ -585,7 +587,36 @@ User `hexes/` directory so third-party games do not require a rebuild once the h
 
 ---
 
-## 21. Success metrics for v1
+## 21. RPG hex — progression and portable sheets
+
+Dual track, program-owned only:
+
+- **Character level 1–12:** logarithmic XP to next level (`xp_to_next(L)` rises each step). Stakes successes drain finite EXP from canon reference cards (verb Act/Talk only; Look grants nothing). On level-up the player chooses an ASI (+1 ability, soft-cap 20).
+- **Skills by use:** progress meters on `weapon:` / `school:` / `srd:` keys promote proficiency ranks to Master; further use unlocks a **specialty +1** (flat), not a larger die.
+- **Saves:** `characters/<pc_id>/sheet.yaml` is the career (abilities, ranks, specialties, scars, gold, inventory). World session keeps NPC/location/object data and `exp_spent` pools. Canon actors declare `progress.exp_pool` — never LLM XP amounts.
+
+## 22. RPG hex — spell schools (authoring)
+
+Catalog rows declare `school` and `school_stats`. The model may classify *which id*, never invent school or numbers.
+
+| School | Owns |
+|---|---|
+| Destruction | Direct harm now (bolt, bullet, direct poison). Weapons share this pipeline; `weapon:` skill ≠ `school:destruction`. |
+| Ward | Placed / indirect hazard. Physical traps use the same math. |
+| Illusion | Perception, trickery, detection, counter-detection, **charm**. |
+| Conjuration | Temporary created mass (never permanent). |
+| Alteration | Mutate what already exists: form, place, status, buffs/debuffs, curses, teleport, dispel/counter, blind/paralysis, time. |
+| Healing | Treatment, recovery, resurrection. |
+
+**Locked positions**
+
+- **Charm is hard Illusion.** Prefer trickery/belief over free mind-control. Counters run through detection, disbelief, and Illusion skill — not only dispel.
+- **Buffs are Alteration.** That makes ranking Alteration a real build choice, not a misc bucket for leftovers.
+- **Brick-wall test:** pass-through → Illusion; solid temporary mass → Conjuration; explodes/stabs/deny → Ward; something became something else → Alteration.
+
+---
+
+## 23. Success metrics for v1
 
 - A stranger can clone, point at a local API, and finish the bundled scene.
 - After SIGINT and reload, inventory, wounds, scene id, and current actor match the last commit.
@@ -597,7 +628,7 @@ User `hexes/` directory so third-party games do not require a rebuild once the h
 
 ---
 
-## 22. Open items
+## 24. Open items
 
 - Exact homemade stat block and whether opposed checks exist in the bundled module.
 - Whether music/volume in `options` is a real local audio stub or a reserved command.
@@ -609,7 +640,7 @@ User `hexes/` directory so third-party games do not require a rebuild once the h
 
 ---
 
-## 23. Immediate next build step
+## 25. Immediate next build step
 
 Implement Stage 0 in Rust: a REPL that loads a campaign folder, classifies a line with rules, calls one local model through a provider trait, writes `state.json` and `transcript.jsonl`, survives restart, and carries a grant table even if the only grants are `store.read`, `store.patch` (narrow), `transcript.append`, and `model.complete`.
 

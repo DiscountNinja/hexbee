@@ -1,0 +1,16 @@
+{
+  "current_scene": "table",
+  "current_actor": "pc",
+  "continue_budget": 1,
+  "rng_seed": null,
+  "clock": 0,
+  "runtime": {
+    "game": "draw_poker",
+    "scores": {
+      "ai1": 95,
+      "ai2": 95,
+      "ai3": 95,
+      "you": 95
+    }
+  }
+}

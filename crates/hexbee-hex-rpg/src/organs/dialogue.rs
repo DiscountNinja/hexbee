@@ -1,19 +1,20 @@
-//! Lean scene / dialogue / action narration.
+//! Scene / dialogue / action narration.
 //!
-//! Tiny models regurgitate fat prompts. Keep inputs short; lock outcomes in Rust;
-//! never dump full character cards or fact lists into the writer.
+//! Lock outcomes in Rust; models paint prose and speech. Length caps are generous
+//! so mid/large models can write full descriptions and dialogue.
 
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use hexbee_provider::{
     complete_json_with_retry, complete_json_with_retry_nudge, DEFAULT_JSON_ATTEMPTS,
 };
 use hexbee_provider::LlmClient;
 
-const MAX_LINE_CHARS: usize = 720;
+/// Hard ceiling after accept — room for multi-paragraph Narrator / Actor prose.
+const MAX_LINE_CHARS: usize = 6000;
 
-/// Prompt scaffolding tiny models love to parrot back as "narration".
+/// Prompt scaffolding models sometimes parrot back as "narration".
 const PROMPT_LEAK_PREFIXES: &[&str] = &[
     "loc:",
     "location:",
@@ -37,6 +38,12 @@ pub struct DialogueRequest {
     pub npc_name: String,
     /// Short voice tag only, e.g. "Dewr: snarky goblin, crude".
     pub card_summary: String,
+    /// Dialog digest from the character card (temper / likes / taboos / voice).
+    #[serde(default)]
+    pub card_dialog: String,
+    /// Situation slice (location, check, flags).
+    #[serde(default)]
+    pub situation: String,
     pub location: String,
     pub player_line: String,
     pub allowed_facts: Vec<String>,
@@ -134,7 +141,16 @@ fn template_line(req: &DialogueRequest) -> String {
             "*wipes a mug, eyes bright* \"Welcome in. Tips keep the ale flowing.\"".into()
         }
     } else if name.contains("groll") {
-        "*cloak shifts, voice low* \"Move along.\"".into()
+        if say.contains("seam")
+            || say.contains("panel")
+            || say.contains("cellar")
+            || say.contains("locked")
+            || say.contains("wall")
+        {
+            "*cloak shifts* \"You found the seam. Ask about that — carefully.\"".into()
+        } else {
+            "*cloak shifts, voice low* \"Come back when you've got something worth my ears.\"".into()
+        }
     } else if name.contains("dremis") {
         "*smoke curls; eyes burn* \"Speak carefully.\"".into()
     } else {
@@ -359,21 +375,28 @@ fn looks_like_prompt_leak(lower: &str) -> bool {
     )
 }
 
+fn normalize_echo_words(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn echoes_player(out_lower: &str, player: &str) -> bool {
     let p = player.trim().to_lowercase();
     if p.len() < 6 {
         return false;
     }
-    let strip = |s: &str| {
-        s.chars()
-            .filter(|c| *c != '*' && *c != '"')
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let a = strip(out_lower);
-    let b = strip(&p);
+    let a = normalize_echo_words(out_lower);
+    let b = normalize_echo_words(&p);
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -381,7 +404,58 @@ fn echoes_player(out_lower: &str, player: &str) -> bool {
         return true;
     }
     // Mostly the player's line pasted back.
-    a.contains(&b) && b.len() * 10 >= a.len() * 7
+    if a.contains(&b) && b.len() * 10 >= a.len() * 7 {
+        return true;
+    }
+    if b.contains(&a) && a.len() >= 12 && a.len() * 10 >= b.len() * 6 {
+        return true;
+    }
+    let aw: std::collections::HashSet<&str> = a.split_whitespace().collect();
+    let bw: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    if aw.is_empty() || bw.is_empty() {
+        return false;
+    }
+    let inter = aw.intersection(&bw).count();
+    let union = aw.union(&bw).count();
+    // Near-copy of the whole line.
+    if inter * 100 / union.max(1) >= 75 && inter >= 3 {
+        return true;
+    }
+    // NPC line is almost entirely a clause lifted from the player (repeated threat).
+    let covered = aw.iter().filter(|w| bw.contains(*w)).count();
+    aw.len() >= 4 && covered * 10 >= aw.len() * 8 && covered >= 4
+}
+
+/// NPC must not narrate the visitor in third person (scene prose as "dialogue").
+/// Second-person Narrator prose ("You…") is allowed and must not trip this.
+pub fn looks_like_visitor_pov_narration(lower: &str) -> bool {
+    let t = lower.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains("the traveler") || t.contains("the player") {
+        return true;
+    }
+    if t.contains("had a feeling") || t.contains("would have to face") {
+        return true;
+    }
+    // Narrator / action paint is second person — not visitor POV as dialogue.
+    if t.starts_with("you ")
+        || t.starts_with("you'd ")
+        || t.starts_with("you're ")
+        || t.starts_with("you've ")
+        || t.starts_with("you'll ")
+    {
+        return false;
+    }
+    let has_quote = t.contains('"') || t.contains('“') || t.contains('”') || t.contains('\'');
+    let has_stage = t.contains('*');
+    if has_quote || has_stage {
+        return false;
+    }
+    // Multi-clause third-person prose with no spoken line and no stage business.
+    let breaks = t.matches('.').count() + t.matches('!').count() + t.matches('?').count();
+    breaks >= 2 && t.split_whitespace().count() >= 12
 }
 
 /// First proper name from a voice tag like "Dewr — snarky goblin" or "Dewr: crude".
@@ -504,10 +578,38 @@ pub fn accept_narration_with_cast(
     echo_needles: &[&str],
     cast_names: &[&str],
 ) -> Option<String> {
-    let mut out = line.trim().replace('\n', " ");
-    while out.contains("  ") {
-        out = out.replace("  ", " ");
-    }
+    accept_narration_tier(line, echo_needles, cast_names, false)
+}
+
+/// Softer accept for banter (no locked check): still blocks refusals / wrong speaker.
+pub fn accept_banter_with_cast(
+    line: &str,
+    echo_needles: &[&str],
+    cast_names: &[&str],
+) -> Option<String> {
+    accept_narration_tier(line, echo_needles, cast_names, true)
+}
+
+fn accept_narration_tier(
+    line: &str,
+    echo_needles: &[&str],
+    cast_names: &[&str],
+    soft_banter: bool,
+) -> Option<String> {
+    // Preserve paragraph breaks; collapse only intra-line runs of spaces.
+    let mut out = line
+        .trim()
+        .lines()
+        .map(|l| {
+            let mut s = l.trim().to_string();
+            while s.contains("  ") {
+                s = s.replace("  ", " ");
+            }
+            s
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     if out.starts_with('{') && out.contains("\"line\"") {
         if let Some(parsed) = parse_line(&out) {
             out = parsed;
@@ -525,6 +627,12 @@ pub fn accept_narration_with_cast(
         out = format!("{truncated}…");
     }
     let lower = out.to_lowercase();
+    if looks_like_llm_refusal(&lower) {
+        return None;
+    }
+    if looks_like_visitor_pov_narration(&lower) {
+        return None;
+    }
     if let Some(npc) = cast_names.first() {
         if looks_like_wrong_speaker_relay(&out, npc) {
             return None;
@@ -545,7 +653,6 @@ pub fn accept_narration_with_cast(
     if npc_mirrors_action(&lower, cast_names) {
         return None;
     }
-    // Absent-cast invention is checked by scene/action callers (not NPC dialogue).
     for needle in echo_needles {
         let n = needle.trim();
         if n.is_empty() {
@@ -557,10 +664,19 @@ pub fn accept_narration_with_cast(
         if n.starts_with("💬 you:") && lower.contains(&n.to_lowercase()) {
             return None;
         }
-        if n.len() >= 12 && lower.contains(&n.to_lowercase()) && (n.len() >= 20 || lower.len() < n.len() + 10)
+        if !soft_banter
+            && n.len() >= 12
+            && lower.contains(&n.to_lowercase())
+            && (n.len() >= 20 || lower.len() < n.len() + 10)
         {
             return None;
         }
+    }
+    if soft_banter {
+        if out.is_empty() {
+            return None;
+        }
+        return Some(out);
     }
     let mut hits = 0usize;
     for needle in echo_needles {
@@ -644,7 +760,56 @@ pub fn accept_narrator_narration(
     if narrator_has_dialogue(&ok) {
         return None;
     }
+    if looks_like_cast_roster(&ok) {
+        return None;
+    }
     Some(ok)
+}
+
+/// Comma-separated name dump with little prose (e.g. "Sally, Groll, Dewr, kitty, Sally").
+pub fn looks_like_cast_roster(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_lowercase();
+    let commas = t.matches(',').count();
+    if commas < 2 {
+        return false;
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() < 3 || words.len() > 14 {
+        return false;
+    }
+    const VERBS: &[&str] = &[
+        "you", "pet", "lean", "leans", "purr", "purrs", "approach", "approaches", "reach",
+        "reaches", "touch", "touches", "stroke", "strokes", "warm", "hand", "the", "a", "an",
+        "into", "your", "with", "from", "and", "to", "of", "in", "on", "at", "is", "are",
+    ];
+    // Roster lines are mostly tokens/names separated by commas, few verbs/prose.
+    let content: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            !w.is_empty() && !VERBS.contains(&w)
+        })
+        .collect();
+    if content.len() < 3 {
+        return false;
+    }
+    let verb_hits = words
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.trim_matches(|c: char| !c.is_alphanumeric()),
+                "pet" | "pets" | "lean" | "leans" | "purr" | "purrs" | "approach" | "approaches"
+                    | "touch" | "touches" | "stroke" | "strokes" | "nuzzle" | "nuzzles"
+                    | "walk" | "walks" | "stand" | "stands" | "sit" | "sits"
+            )
+        })
+        .count();
+    verb_hits == 0 && commas + 1 >= content.len().saturating_sub(1)
 }
 
 fn short_facts(facts: &[String], max: usize) -> String {
@@ -664,88 +829,180 @@ fn short_tags(tags: &[String], max: usize) -> String {
         .join("; ")
 }
 
-/// Generate an NPC dialogue line constrained by a short voice tag + few facts.
-pub async fn generate_npc_line(llm: &dyn LlmClient, req: &DialogueRequest) -> DialogueResponse {
-    let facts = short_facts(&req.allowed_facts, 6);
-    let fiction_guard = "You are a fictional character in a tabletop RPG — not an AI assistant. \
-Never refuse, apologize as an AI, or say you cannot help. Always reply in character.";
-    // Never put example dialogue in the schema — tiny models copy it verbatim.
-    let system = if req.check_success.is_some() {
-        format!(
-            "You are {name} ({voice}) at {place}.\n\
-The rules already rolled a social skill check — honor the locked outcome in your reply.\n\
-Reply in character to what they did or said. A *gesture* and one or two spoken sentences is enough.\n\
-React as yourself. Never perform their action, and never repeat their words back.\n\
-Never invent labels (Loc/Memory/Present/Player).\n\
-Never speak as a different character — only as {name}.\n\
-{fiction_guard}\n\
-Return ONLY JSON with key line (string).",
-            name = req.npc_name,
-            voice = req.card_summary,
-            place = req.location,
-            fiction_guard = fiction_guard,
-        )
+/// Request for a short PC spoken beat when the player only addressed someone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerSpeechRequest {
+    pub player_name: String,
+    pub npc_name: String,
+    pub location: String,
+    #[serde(default)]
+    pub fallback: String,
+}
+
+/// Invent a brief in-character player line when they typed bare `talk to X`.
+/// Does not grant loot or change the world — presentation only.
+pub async fn generate_player_line(
+    llm: &dyn LlmClient,
+    req: &PlayerSpeechRequest,
+) -> DialogueResponse {
+    let llm = llm.dialog();
+    let pov = if req.player_name.trim().is_empty() {
+        "You"
     } else {
-        format!(
-            "You are {name} ({voice}) at {place}.\n\
-Reply in character only. A *gesture* and one or two spoken sentences is enough.\n\
-React as yourself. Never perform their action, and never repeat their words back.\n\
-Never invent labels (Loc/Memory/Present/Player).\n\
-Never speak as a different character — only as {name}.\n\
-{fiction_guard}\n\
-Return ONLY JSON with key line (string).",
-            name = req.npc_name,
-            voice = req.card_summary,
-            place = req.location,
-            fiction_guard = fiction_guard,
-        )
+        req.player_name.trim()
     };
-    let they_do = if req.player_action.is_empty() {
-        "(none)".to_string()
+    let npc = req.npc_name.trim();
+    let system = format!(
+        "You write one spoken line for the player character {pov} addressing {npc} at {place}.\n\
+Return ONLY JSON with key line (string): a natural greeting or opener in quotes or plain speech.\n\
+No stage directions, no NPC reply, no loot, no plot grants. Do not narrate the room.",
+        place = req.location,
+    );
+    let user = format!("Speak to {npc}.");
+    let fallback = if req.fallback.trim().is_empty() {
+        format!("Got a moment, {npc}?")
     } else {
-        req.player_action.clone()
+        req.fallback.clone()
     };
+    let line = complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
+        let raw = parse_line(text)?;
+        let cleaned = raw.trim().trim_matches('"').trim();
+        // Invented PC openers stay one line; authored speech uses the typed text elsewhere.
+        if cleaned.is_empty() || cleaned.chars().count() > 400 {
+            return None;
+        }
+        // Reject if the model answered as the NPC.
+        let lower = cleaned.to_lowercase();
+        if lower.starts_with(&npc.to_lowercase()) && lower.contains(':') {
+            return None;
+        }
+        Some(cleaned.to_string())
+    })
+    .await
+    .unwrap_or(fallback);
+    DialogueResponse { line }
+}
+
+pub fn template_player_line(npc_name: &str) -> String {
+    let name = npc_name.trim();
+    if name.is_empty() {
+        "Got a moment?".into()
+    } else {
+        format!("Got a moment, {name}?")
+    }
+}
+
+/// Visitor speech string for Actor prompts / echo needles.
+fn actor_visitor_speech(req: &DialogueRequest) -> String {
     let they_say = if req.player_speech.is_empty() {
         crate::organs::speech_to_npc(&req.player_line, &req.npc_name)
     } else {
         crate::organs::speech_to_npc(&req.player_speech, &req.npc_name)
     };
-    let traveler_speech = if they_say.trim().is_empty() {
+    if they_say.trim().is_empty() {
         let raw = req.player_line.trim();
         if raw.is_empty() {
-            "(the traveler approaches to speak)".to_string()
+            String::new()
         } else {
             raw.to_string()
         }
     } else {
-        they_say.clone()
+        they_say
+    }
+}
+
+/// Natural-language Actor user prompt — omits empty / `(none)` rows so tiny models do not parrot them.
+pub(crate) fn actor_banter_user(req: &DialogueRequest) -> String {
+    let voice = if req.card_dialog.trim().is_empty() {
+        req.card_summary.as_str()
+    } else {
+        req.card_dialog.as_str()
     };
-    let locked = short_facts(&req.locked_outcome, 8);
-    let user = format!(
-        "Memory: {}\nFacts: {}\nLocked: {}\nTraveler action: {}\nTraveler speech: {}",
-        if req.memory.is_empty() {
-            "(none)"
-        } else {
-            &req.memory
-        },
-        if facts.is_empty() { "(none)" } else { &facts },
-        if locked.is_empty() { "(none)" } else { &locked },
-        they_do,
-        &traveler_speech,
-    );
+    let mut parts = Vec::new();
+    if !voice.trim().is_empty() {
+        parts.push(format!("You are {} — {}.", req.npc_name, voice.trim()));
+    } else {
+        parts.push(format!("You are {}.", req.npc_name));
+    }
+    let place = if req.situation.trim().is_empty() {
+        format!("at {}", req.location)
+    } else {
+        req.situation.trim().to_string()
+    };
+    parts.push(format!("Place: {place}."));
+    let locked = short_facts(&req.locked_outcome, 16);
+    if req.check_success.is_some() && !locked.is_empty() {
+        parts.push(format!("A check already resolved — honor this: {locked}"));
+    }
+    if !req.memory.trim().is_empty() {
+        parts.push(format!("Recent memory: {}", req.memory.trim()));
+    }
+    let did = req.player_action.trim();
+    if !did.is_empty() {
+        parts.push(format!("The visitor did: {did}"));
+    }
+    let said = actor_visitor_speech(req);
+    if said.trim().is_empty() {
+        parts.push("The visitor has come in and is waiting for you to speak.".into());
+    } else {
+        parts.push(format!("The visitor said: \"{}\"", said.trim()));
+    }
+    parts.push("Reply in character.".into());
+    parts.join("\n")
+}
+
+fn actor_banter_system(req: &DialogueRequest) -> String {
+    let voice = if req.card_summary.trim().is_empty() {
+        req.npc_name.clone()
+    } else {
+        req.card_summary.clone()
+    };
+    if req.check_success.is_some() {
+        format!(
+            "You are {name}, {voice}, in a fantasy tavern ({place}).\n\
+Answer as {name}. Role play only. Honor any Locked outcome in the user message.\n\
+Do not narrate the visitor, repeat their words, or speak as anyone else.\n\
+Return ONLY JSON with key line (string).",
+            name = req.npc_name,
+            voice = voice,
+            place = req.location,
+        )
+    } else {
+        format!(
+            "You are {name}, {voice}, in a fantasy tavern ({place}).\n\
+Answer as {name}. Role play only.\n\
+Do not narrate the visitor, repeat their words, or speak as anyone else.\n\
+Return ONLY JSON with key line (string).",
+            name = req.npc_name,
+            voice = voice,
+            place = req.location,
+        )
+    }
+}
+
+/// Generate an NPC dialogue line from voice + situation + locked facts.
+pub async fn generate_npc_line(llm: &dyn LlmClient, req: &DialogueRequest) -> DialogueResponse {
+    let llm = llm.dialog();
+    let facts = short_facts(&req.allowed_facts, 12);
+    let system = actor_banter_system(req);
+    let traveler_speech = actor_visitor_speech(req);
+    let they_do = req.player_action.trim().to_string();
+    let user = actor_banter_user(req);
     let fallback = template_line(req);
     let fallback_for_finalize = fallback.clone();
     let needles = [
         traveler_speech.as_str(),
         they_do.as_str(),
         req.card_summary.as_str(),
+        req.card_dialog.as_str(),
         facts.as_str(),
         req.location.as_str(),
         req.memory.as_str(),
     ];
     let cast = [req.npc_name.as_str()];
+    let locked_check = req.check_success.is_some();
     let retry_nudge = format!(
-        "Speak only as {name} in character — short quoted reply, no refusals, no other NPC names.",
+        "Answer as {name}. Role play only. No refusals, no other NPC names.",
         name = req.npc_name,
     );
     let line = complete_json_with_retry_nudge(
@@ -756,12 +1013,21 @@ Return ONLY JSON with key line (string).",
         Some(&retry_nudge),
         |text| {
             let raw = parse_line(text)?;
-            accept_narration_with_cast(&raw, &needles, &cast)
+            if locked_check {
+                accept_narration_with_cast(&raw, &needles, &cast)
+            } else {
+                accept_banter_with_cast(&raw, &needles, &cast)
+            }
         },
     )
     .await
     .unwrap_or_else(|| {
-        info!(npc = %req.npc_name, "dialogue using fallback after retries");
+        warn!(
+            npc = %req.npc_name,
+            reason = "accept_failed_after_retries",
+            dialogue_fallback = true,
+            "dialogue_fallback"
+        );
         fallback
     });
     let line = crate::organs::finalize_npc_line_with_prior(
@@ -780,6 +1046,7 @@ pub async fn generate_scene_transition(
     llm: &dyn LlmClient,
     req: &SceneTransitionRequest,
 ) -> DialogueResponse {
+    let llm = llm.dialog();
     let pov = if req.player_name.trim().is_empty() {
         "You"
     } else {
@@ -787,7 +1054,7 @@ pub async fn generate_scene_transition(
     };
     let system = format!(
         "Narrate a scene transition for {pov}. Always second person (\"You…\").\n\
-One short vivid sentence about the move from {from} to {to} — footsteps, doorways, light, sound.\n\
+Write a vivid crossing from {from} to {to} — footsteps, doorways, light, sound. A few sentences or a short paragraph is fine.\n\
 If a Spotlight is listed, let the last image be that thing, with no explanation.\n\
 Do not name a password or an amulet, and do not tell them what to do.\n\
 Do NOT describe who else is standing in the new room. No stats or labels.\n\
@@ -832,8 +1099,9 @@ pub async fn generate_scene_narration(
     llm: &dyn LlmClient,
     req: &SceneRequest,
 ) -> DialogueResponse {
-    let tags = short_tags(&req.visible_cards, 6);
-    let facts = short_facts(&req.visible_facts, 6);
+    let llm = llm.dialog();
+    let tags = short_tags(&req.visible_cards, 12);
+    let facts = short_facts(&req.visible_facts, 12);
     let pov = if req.player_name.trim().is_empty() {
         "You"
     } else {
@@ -841,7 +1109,7 @@ pub async fn generate_scene_narration(
     };
     let system = format!(
         "Describe {place} for {pov} as they find it. Always second person (\"You…\").\n\
-A short paragraph is fine: the light, the sound, who is near, and what draws the eye.\n\
+Write a rich description: light, sound, smell, who is near, and what draws the eye. One or two paragraphs is welcome.\n\
 Use your own words. People and things already listed may be in the picture.\n\
 Do not state the goal. Do not mention a password or an amulet. Do not tell them what to do or where to go.\n\
 Do not invent anyone who is not already here, and do not invent quest items.\n\
@@ -896,8 +1164,9 @@ pub async fn generate_action_narration(
     llm: &dyn LlmClient,
     req: &ActionNarrationRequest,
 ) -> DialogueResponse {
-    let tags = short_tags(&req.visible_cards, 3);
-    let locked = short_facts(&req.locked_outcome, 8);
+    let llm = llm.dialog();
+    let tags = short_tags(&req.visible_cards, 8);
+    let locked = short_facts(&req.locked_outcome, 16);
     let rich = req.locked_outcome.iter().any(|o| {
         let l = o.to_lowercase();
         l.contains("arrived=")
@@ -915,15 +1184,17 @@ pub async fn generate_action_narration(
         o.starts_with("soft_interact") || o.starts_with("soft_discovered")
     });
     let budget = if rich || dressed {
-        "A short paragraph, second person (\"You…\"). Narrate what they do, how the thing responds, and who is nearby."
+        "Second person (\"You…\"). Write a full beat: what they do, how the thing and room respond, who is nearby. A paragraph or two is welcome."
     } else {
-        "A few sentences, second person (\"You…\"). Narrate what they do and how the room answers."
+        "Second person (\"You…\"). Narrate what they do and how the room answers — sensory detail welcome; a full paragraph is fine."
     };
     let system = format!(
         "Narrate one tavern beat at {place} for {pov}. Rules already decided the outcome.\n\
 Framing: {card}\n\
 Honor the locked outcome. {budget}\n\
 Describe the attempt in your own words. Do not print what they typed.\n\
+Mundane reactions may invent sensory color (purr, lean, shift of weight) that fits the locked facts.\n\
+Do not invent loot, deaths, wounds, or canon flags not in the locked outcome.\n\
 People and things already here can be part of the picture. Set them beside the action.\n\
 No quoted speech and no \"she said\" — the people speak on their own turn.\n\
 Do not let someone else perform {pov}'s action.\n\
@@ -996,6 +1267,8 @@ mod tests {
             &DialogueRequest {
                 npc_name: "Groll".into(),
                 card_summary: "Groll: cloaked patron".into(),
+                card_dialog: String::new(),
+                situation: String::new(),
                 location: "main hall".into(),
                 player_line: "Talk to Groll.".into(),
                 allowed_facts: vec![],
@@ -1023,6 +1296,8 @@ mod tests {
             &DialogueRequest {
                 npc_name: "Groll".into(),
                 card_summary: "Groll: cloaked patron".into(),
+                card_dialog: String::new(),
+                situation: String::new(),
                 location: "main hall".into(),
                 player_line: "Groll".into(),
                 allowed_facts: vec![
@@ -1054,6 +1329,8 @@ mod tests {
             &DialogueRequest {
                 npc_name: "Dewr".into(),
                 card_summary: "Dewr: snarky, crude".into(),
+                card_dialog: "Dewr | voice: short, mocking | temper: snarky".into(),
+                situation: "at outside the tavern; dewr_scam_cleared=false".into(),
                 location: "outside".into(),
                 player_line: "hello".into(),
                 allowed_facts: vec!["dewr_blocks_door=true".into()],
@@ -1069,6 +1346,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reject_all_falls_back_to_template() {
+        let llm = FakeLlm::new([
+            r#"{"line":"I'm sorry, but I can't assist with that."}"#,
+            r#"{"line":"I'm sorry, but I can't assist with that."}"#,
+            r#"{"line":"I'm sorry, but I can't assist with that."}"#,
+            r#"{"line":"I'm sorry, but I can't assist with that."}"#,
+        ]);
+        let resp = generate_npc_line(
+            &llm,
+            &DialogueRequest {
+                npc_name: "Sally".into(),
+                card_summary: "Sally: playful".into(),
+                card_dialog: "Sally | voice: playful | likes: tips".into(),
+                situation: "at main hall; outcome=fail".into(),
+                location: "main hall".into(),
+                player_line: "charm you".into(),
+                allowed_facts: vec![],
+                memory: String::new(),
+                player_action: String::new(),
+                player_speech: String::new(),
+                locked_outcome: vec!["success=false".into()],
+                check_success: Some(false),
+            },
+        )
+        .await;
+        assert!(
+            resp.line.contains("Welcome") || resp.line.contains("ale") || resp.line.contains("mug"),
+            "expected Sally template fallback, got {}",
+            resp.line
+        );
+    }
+
+    #[tokio::test]
     async fn dialogue_retries_past_placeholder_then_succeeds() {
         let llm = FakeLlm::new([
             r#"{"line":"*does something* \"says this\""}"#,
@@ -1079,6 +1389,8 @@ mod tests {
             &DialogueRequest {
                 npc_name: "Dewr".into(),
                 card_summary: "Dewr: snarky, crude".into(),
+                card_dialog: String::new(),
+                situation: String::new(),
                 location: "outside".into(),
                 player_line: "hello".into(),
                 allowed_facts: vec!["dewr_blocks_door=true".into()],
@@ -1178,6 +1490,73 @@ mod tests {
     }
 
     #[test]
+    fn accept_rejects_traveler_pov_narration() {
+        let bad = "The traveler took a deep breath, looking at the lantern light outside the tavern. He had a feeling that he had been caught and would have to face the consequences.";
+        assert!(looks_like_visitor_pov_narration(&bad.to_lowercase()));
+        assert_eq!(
+            accept_narration_with_cast(bad, &["Last chance runt, out of the way or bleed."], &["Dewr"]),
+            None
+        );
+        assert!(accept_banter_with_cast(bad, &[], &["Dewr"]).is_none());
+    }
+
+    #[test]
+    fn accept_rejects_player_threat_echo() {
+        let player = "Out of the way, punk. You're going to get hurt.";
+        let echo = "You're going to get hurt. You're going to get hurt.";
+        assert_eq!(
+            accept_narration_with_cast(echo, &[player], &["Dewr"]),
+            None
+        );
+    }
+
+    #[test]
+    fn accept_keeps_in_character_stage_and_quote() {
+        let good = r#"*ears flatten* "Scram.""#;
+        let out = accept_narration_with_cast(
+            good,
+            &["Last chance runt, out of the way or bleed."],
+            &["Dewr"],
+        );
+        assert_eq!(out.as_deref(), Some(good));
+    }
+
+    #[test]
+    fn accept_preserves_paragraph_breaks() {
+        let multi = "You step into warm air and woodsmoke.\n\nThe bar lanterns pool gold on the floorboards.";
+        let out = accept_narrator_narration(multi, &[], &[]).unwrap();
+        assert!(out.contains('\n'), "paragraphs must survive accept, got {out:?}");
+        assert!(out.contains("woodsmoke"));
+        assert!(out.contains("lanterns"));
+    }
+
+    #[test]
+    fn accept_allows_long_narration_under_cap() {
+        let long = format!(
+            "You take in the hall. {}",
+            "Warm light and low talk fill the room. ".repeat(80)
+        );
+        assert!(long.chars().count() > 720);
+        assert!(long.chars().count() < 6000);
+        let out = accept_narrator_narration(&long, &[], &[]).unwrap();
+        assert!(!out.ends_with('…'), "must not truncate under the new cap");
+        assert!(out.chars().count() > 720);
+    }
+
+    #[test]
+    fn narrator_rejects_cast_roster_dump() {
+        let dump = "Sally, Groll, Dewr, kitty, Sally";
+        assert!(looks_like_cast_roster(dump));
+        assert_eq!(accept_narrator_narration(dump, &[], &[]), None);
+        let good = "You pet the sleeping kitty. It leans into your hand.";
+        assert!(!looks_like_cast_roster(good));
+        assert_eq!(
+            accept_narrator_narration(good, &["Pet the kitty."], &[]).as_deref(),
+            Some(good)
+        );
+    }
+
+    #[test]
     fn sanitize_rejects_loc_leak_and_player_echo() {
         assert_eq!(
             sanitize_narration("Loc: outside the tavern", &[], "fallback"),
@@ -1225,6 +1604,8 @@ mod tests {
             &DialogueRequest {
                 npc_name: "Dewr".into(),
                 card_summary: "Dewr: snarky, crude".into(),
+                card_dialog: String::new(),
+                situation: String::new(),
                 location: "outside".into(),
                 player_line: "Sneek past the Goblin.".into(),
                 allowed_facts: vec!["dewr_blocks_door=true".into()],
@@ -1339,6 +1720,41 @@ mod tests {
         assert_eq!(
             cast_name_from_card("Dewr: snarky, crude").as_deref(),
             Some("Dewr")
+        );
+    }
+
+    #[test]
+    fn actor_banter_user_omits_empty_none_fields() {
+        let req = DialogueRequest {
+            npc_name: "Sally".into(),
+            card_summary: "young flirty waitress".into(),
+            card_dialog: String::new(),
+            situation: "at main hall".into(),
+            location: "main hall".into(),
+            player_line: "talk to sally".into(),
+            allowed_facts: vec![],
+            memory: String::new(),
+            player_action: String::new(),
+            player_speech: "Tell me about yourself?".into(),
+            locked_outcome: vec![],
+            check_success: None,
+        };
+        let user = actor_banter_user(&req);
+        assert!(
+            !user.contains("(none)"),
+            "must not feed (none) placeholders, got {user}"
+        );
+        assert!(
+            !user.to_lowercase().contains("they do"),
+            "empty action must not appear, got {user}"
+        );
+        assert!(
+            user.contains("The visitor said:") && user.contains("Tell me about yourself?"),
+            "expected natural visitor said line, got {user}"
+        );
+        assert!(
+            user.contains("You are Sally"),
+            "expected identity lead, got {user}"
         );
     }
 

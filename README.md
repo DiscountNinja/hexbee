@@ -1,12 +1,54 @@
 # Hexbee
-This is an experiment to make a simple AI more intelligent by managing its memory, and carefully using it as an organ in reasoning in a larger runtime. 
-Local-first agent runtime in Rust. The **kernel** owns memory, legality, persistence, and permissions. Language models are narrow **organs** behind typed contracts. V1 ships a playable **tavern RPG hex** with file-backed campaigns. 
+HexBee is a hands-on automation tool. Rather than giving an LLM broad control over processing, automation, and system operations, HexBee integrates LLM calls as specialized organs within a larger software system.
+
+The LLM handles interpretation, language, and reasoning. The program handles execution, permissions, validation, memory management, and state. By manually structuring prompts and selectively supplying context, we can break complex tasks into smaller operations and use relatively lightweight models without relying on expensive, unrestricted LLM calls.
+
+The result is an extensible automation environment where AI provides intelligence, while the system retains control.
+
+## Phase 1
+
+A robust RPG system where the simple text world in YAML can be interpreted and run like a full D&D session, creating the details between the text for a dynamic adventure. 
+
+Goal: This is the steel man of the test to make the technology and understand it.
+
+## Phase 2 
+
+Tool creation. File manager, email manager, daily tasks. This is your secretary agent with power. Rather than giving an LLM buttons to full destructive power over your computer. Command calls are strict, categorized, and put on a schedule. 
+
+Goal: Create a personal assistant & make it valuable to make your time more effective.
+
+## Phase 3
+
+Company-in-a-box. Expand automation to various API’s and systems. Agent managers and project managers will create goals and put agents on a schedule to meet deadlines and fit the content pipeline you need. Individual agents will collaborate within HexBee toward project goals. Automate what we can and let the human do human things.
+
+Goal: Create an agent pipeline that mimics a company structure & employees for auto-managed automation with human oversight.
+
+## Technology
+
+HexBee uses structured LLM calls to translate human intent into machine-readable instructions. The program interprets those instructions, routes them to the appropriate systems, and controls execution. 
+
+Example.
+In the RPG, an LLM is specifically asked to identify if the prompt is an action, talk, observation, or query.
+Then what is the subject, identifying the thing in the scene.
+
+We further hand that off to the path of those verbs. If it is an action, what type of action? Is the subject a character, creature (animal/monster), object, or place?
+
+The program gets direct results from the LLM to interpret the complex language from people and breaks it down into actionable logic.
+
+The LLM calls are not restricted to any agent; many types of agents can easily be plugged into.
+
+## Philosophy
+
+Phase 1: Can HexBee think and operate within a complex simulated world?
+Phase 2: Can HexBee safely perform useful work in the real world?
+Phase 3: Can HexBee coordinate sustained work across multiple agents and systems?
 
 ## Quick start
 
 ```bash
-# optional local model for dialogue / competency scoring
+# classify (purpose / SceneBind) + dialog (Actor / Narrator)
 ollama pull qwen2.5:0.5b
+ollama pull qwen2.5:7b
 
 cargo run -p hexbee-cli
 ```
@@ -22,10 +64,13 @@ Environment:
 
 | Variable | Meaning |
 |----------|---------|
-| `HEXBEE_MODEL` | Ollama model tag (default `qwen2.5:0.5b`) |
+| `HEXBEE_MODEL` | Ollama classify model tag (default `qwen2.5:0.5b`) — purpose / SceneBind |
+| `HEXBEE_DIALOG_MODEL` | Ollama dialog model tag (default `qwen2.5:7b`) — Actor / Narrator paint |
+| `HEXBEE_OLLAMA_KEEP_ALIVE` | Ollama only: keep model loaded (`-1` default, or `30m` / seconds) |
 | `HEXBEE_SEED` | RNG seed for deterministic combat/checks |
 | `HEXBEE_LOG_FILE` | Log path (default `logs/hexbee.log`) |
 | `HEXBEE_LOG_STDERR` | Set `1` to also mirror logs to stderr |
+| `HEXBEE_LLM_TRACE` | Set `1` to log full LLM system/user/raw on each retry attempt |
 | `RUST_LOG` | tracing filter |
 
 ## Architecture

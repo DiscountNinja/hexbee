@@ -10,6 +10,10 @@ pub struct OllamaClient {
     base_url: String,
     model: String,
     http: reqwest::Client,
+    /// Ollama-only: how long the model stays loaded after a request (`-1` = until unload).
+    keep_alive: serde_json::Value,
+    num_predict_json: u32,
+    num_predict_text: u32,
 }
 
 impl OllamaClient {
@@ -18,7 +22,27 @@ impl OllamaClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             http: reqwest::Client::new(),
+            keep_alive: keep_alive_from_env(),
+            num_predict_json: 120,
+            num_predict_text: 160,
         }
+    }
+
+    /// Override keep-alive (tests / callers). Accepts seconds (`3600`), `-1`, or duration strings (`30m`).
+    pub fn with_keep_alive(mut self, keep_alive: serde_json::Value) -> Self {
+        self.keep_alive = keep_alive;
+        self
+    }
+
+    /// Override Ollama `num_predict` for JSON and plain completions.
+    pub fn with_predict(mut self, json: u32, text: u32) -> Self {
+        self.num_predict_json = json;
+        self.num_predict_text = text;
+        self
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     fn model_listed(configured: &str, names: &[String]) -> bool {
@@ -57,6 +81,11 @@ struct TagModel {
     model: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PsResponse {
+    models: Option<Vec<TagModel>>,
+}
+
 impl LlmClient for OllamaClient {
     fn complete<'a>(
         &'a self,
@@ -74,13 +103,17 @@ impl LlmClient for OllamaClient {
         self.chat(system, user, true)
     }
 
+    fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
+        self
+    }
+
     fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
         Box::pin(async move {
-            let url = format!("{}/api/tags", self.base_url);
-            debug!(%url, model = %self.model, "ollama probe");
+            let tags_url = format!("{}/api/tags", self.base_url);
+            debug!(%tags_url, model = %self.model, "ollama probe");
             let resp = match self
                 .http
-                .get(&url)
+                .get(&tags_url)
                 .timeout(std::time::Duration::from_secs(2))
                 .send()
                 .await
@@ -133,15 +166,90 @@ impl LlmClient for OllamaClient {
                     detail: format!("model '{}' not found", self.model),
                 };
             }
-            info!(model = %self.model, "ollama probe online");
+            let running = self.running_models().await;
+            let running = pick_running(&self.model, &running);
+            info!(
+                model = %self.model,
+                running = ?running,
+                "ollama probe online"
+            );
             LlmStatus::Online {
                 model: self.model.clone(),
+                running,
             }
         })
     }
 }
 
+fn pick_running(configured: &str, running: &[String]) -> Option<String> {
+    if running.is_empty() {
+        return None;
+    }
+    running
+        .iter()
+        .find(|n| OllamaClient::model_listed(configured, std::slice::from_ref(*n)))
+        .cloned()
+        .or_else(|| running.first().cloned())
+}
+
+/// `HEXBEE_OLLAMA_KEEP_ALIVE` — seconds (`3600`), `-1` (stay loaded), or duration (`30m`, `24h`).
+/// Default `-1` so play pauses do not unload the model. Ollama-only; other providers ignore this.
+fn keep_alive_from_env() -> serde_json::Value {
+    parse_keep_alive(std::env::var("HEXBEE_OLLAMA_KEEP_ALIVE").ok().as_deref())
+}
+
+fn parse_keep_alive(raw: Option<&str>) -> serde_json::Value {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => serde_json::json!(-1),
+        Some(t) => {
+            if let Ok(n) = t.parse::<i64>() {
+                serde_json::json!(n)
+            } else {
+                serde_json::json!(t)
+            }
+        }
+    }
+}
+
 impl OllamaClient {
+    /// Models currently loaded in memory (`GET /api/ps`). Empty if none or probe fails.
+    async fn running_models(&self) -> Vec<String> {
+        let url = format!("{}/api/ps", self.base_url);
+        let resp = match self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                debug!(error = %e, "ollama /api/ps unreachable");
+                return Vec::new();
+            }
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        let parsed: PsResponse = match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(error = %e, "ollama /api/ps parse failed");
+                return Vec::new();
+            }
+        };
+        parsed
+            .models
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| m.name.or(m.model))
+            .collect()
+    }
+
     fn chat<'a>(
         &'a self,
         system: &'a str,
@@ -161,18 +269,24 @@ impl OllamaClient {
             let mut body = serde_json::json!({
                 "model": self.model,
                 "stream": false,
+                "keep_alive": self.keep_alive.clone(),
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
                 "options": {
-                    "num_predict": if json_format { 120 } else { 160 },
+                    "num_predict": if json_format {
+                        self.num_predict_json
+                    } else {
+                        self.num_predict_text
+                    },
                     "temperature": 0.4,
                 }
             });
             if json_format {
                 body["format"] = serde_json::json!("json");
             }
+            debug!(keep_alive = %self.keep_alive, "ollama keep_alive");
             let resp = match self.http.post(&url).json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -234,5 +348,35 @@ mod tests {
         assert!(OllamaClient::model_listed("qwen2.5:0.5b", &names));
         assert!(OllamaClient::model_listed("qwen2.5", &names));
         assert!(!OllamaClient::model_listed("mistral", &names));
+    }
+
+    #[test]
+    fn pick_running_prefers_configured() {
+        let running = vec!["llama3:latest".into(), "qwen2.5:0.5b".into()];
+        assert_eq!(
+            pick_running("qwen2.5:0.5b", &running).as_deref(),
+            Some("qwen2.5:0.5b")
+        );
+        assert_eq!(
+            pick_running("mistral", &running).as_deref(),
+            Some("llama3:latest")
+        );
+        assert_eq!(pick_running("qwen2.5:0.5b", &[]), None);
+    }
+
+    #[test]
+    fn keep_alive_default_is_indefinite() {
+        assert_eq!(parse_keep_alive(None), serde_json::json!(-1));
+        assert_eq!(parse_keep_alive(Some("")), serde_json::json!(-1));
+        let client =
+            OllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b").with_keep_alive(serde_json::json!(-1));
+        assert_eq!(client.keep_alive, serde_json::json!(-1));
+    }
+
+    #[test]
+    fn keep_alive_parses_duration_and_seconds() {
+        assert_eq!(parse_keep_alive(Some("30m")), serde_json::json!("30m"));
+        assert_eq!(parse_keep_alive(Some("3600")), serde_json::json!(3600));
+        assert_eq!(parse_keep_alive(Some("-1")), serde_json::json!(-1));
     }
 }

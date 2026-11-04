@@ -1,0 +1,19 @@
+id: illusion_false_wall
+label: false wall
+weapon: false
+use_ammo: true
+charges: 1
+reloadable: false
+range_bands: [here, near]
+school: illusion
+skill: school:illusion
+combat_description: "A brick wall shimmers — pass through and it is nothing."
+spend: charge
+school_stats:
+  kind: illusion
+  sense: sight
+  believability: 12
+  duration_turns: 8
+  detectable_by: [illusion]
+  blocks_passage: false
+  form_id: brick_wall

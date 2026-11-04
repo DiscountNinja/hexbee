@@ -9,6 +9,34 @@ use crate::traits::LlmClient;
 /// Default attempts for JSON completions (1 try + 2 retries).
 pub const DEFAULT_JSON_ATTEMPTS: usize = 3;
 
+/// When `HEXBEE_LLM_TRACE=1` or `true`, log full system/user/raw on each attempt.
+fn llm_trace_enabled() -> bool {
+    match std::env::var("HEXBEE_LLM_TRACE") {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    }
+}
+
+fn trace_attempt(system: &str, user: &str, raw: &str, accepted: bool, attempt: usize) {
+    if !llm_trace_enabled() {
+        return;
+    }
+    info!(
+        attempt,
+        accepted,
+        system_chars = system.chars().count(),
+        user_chars = user.chars().count(),
+        raw_chars = raw.chars().count(),
+        system = %system,
+        user = %user,
+        raw = %raw,
+        "hexbee_llm_trace"
+    );
+}
+
 /// Run `complete_json`, validating each reply. Retries with a short nudge on failure.
 ///
 /// `accept` returns `Some(T)` when the raw model text is usable.
@@ -56,11 +84,13 @@ Output valid JSON only with real content — no placeholders, no prompt labels, 
         match llm.complete_json(system, &user_attempt).await {
             Ok(text) => {
                 if let Some(ok) = accept(&text) {
+                    trace_attempt(system, &user_attempt, &text, true, attempt);
                     if attempt > 1 {
                         info!(attempt, "llm json accepted after retry");
                     }
                     return Some(ok);
                 }
+                trace_attempt(system, &user_attempt, &text, false, attempt);
                 last_err = Some(format!("rejected attempt {attempt}"));
                 warn!(attempt, sample = %truncate(&text, 80), "llm json rejected; retrying");
             }
@@ -104,11 +134,13 @@ Output valid JSON only with real content — no placeholders, no prompt labels."
         match llm.complete(system, &user_attempt).await {
             Ok(text) => {
                 if let Some(ok) = accept(&text) {
+                    trace_attempt(system, &user_attempt, &text, true, attempt);
                     if attempt > 1 {
                         info!(attempt, "llm text accepted after retry");
                     }
                     return Some(ok);
                 }
+                trace_attempt(system, &user_attempt, &text, false, attempt);
                 last_err = Some(format!("rejected attempt {attempt}"));
                 warn!(attempt, sample = %truncate(&text, 80), "llm text rejected; retrying");
             }

@@ -19,6 +19,8 @@ pub struct HexOutput {
     pub narration: Option<String>,
     pub organ_trace: Vec<String>,
     pub ended: bool,
+    /// Next seat must clear the board and wait for space (hot-seat fog).
+    pub fog_gate: bool,
 }
 
 pub type HexResult = Result<HexOutput, String>;

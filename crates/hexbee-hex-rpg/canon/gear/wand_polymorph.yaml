@@ -1,0 +1,22 @@
+id: wand_polymorph
+label: wand of polymorph
+weapon: false
+use_ammo: true
+charges: 3
+reloadable: true
+range_bands: [near, mid]
+school: alteration
+skill: school:alteration
+combat_description: null
+spend: charge
+recharge:
+  kind: enchanted_table
+  requires: recharge_table
+  turns: 1
+school_stats:
+  kind: alteration
+  from_tag: ""
+  to_form: toad
+  duration_turns: 5
+  reversible: true
+  target_kind: creature

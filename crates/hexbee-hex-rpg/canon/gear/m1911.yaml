@@ -1,0 +1,24 @@
+id: m1911
+label: M1911
+weapon: true
+use_ammo: true
+charges: 7
+reloadable: true
+range_bands: [near, mid, far]
+school: destruction
+skill: weapon:pistol
+combat_description: null
+spend: charge
+magazine_size: 7
+recharge:
+  kind: portable_mag
+  requires: mag_45acp
+  turns: 1
+school_stats:
+  kind: destruction
+  damage_type: avulsion
+  dice: d20
+  bolts: 1
+  projectile: bullet
+  aoe: false
+  location_rolls: 1

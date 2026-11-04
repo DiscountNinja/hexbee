@@ -1,0 +1,19 @@
+id: scroll_firebolt
+label: Scroll of FireBolt
+weapon: true
+use_ammo: true
+charges: 1
+reloadable: false
+range_bands: [near, mid, far]
+school: destruction
+skill: school:destruction
+combat_description: "Three glowing firebolts form above and streak toward the victim."
+spend: charge
+school_stats:
+  kind: destruction
+  damage_type: burn
+  dice: d20
+  bolts: 3
+  projectile: none
+  aoe: false
+  location_rolls: 1

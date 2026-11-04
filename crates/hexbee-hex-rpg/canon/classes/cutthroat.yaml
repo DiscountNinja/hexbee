@@ -1,0 +1,11 @@
+id: cutthroat
+label: Cutthroat
+vital_focus:
+  - neck
+  - upper_torso
+weapon_proficiency:
+  knife: expert
+  bow: trained
+morale_baseline: 0
+tags:
+  - assassin

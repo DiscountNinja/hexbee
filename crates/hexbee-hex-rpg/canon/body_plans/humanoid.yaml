@@ -1,0 +1,34 @@
+id: humanoid
+parts:
+  - id: head
+    label: head
+    vital: true
+    death_switch: brain
+  - id: neck
+    label: neck
+    vital: true
+  - id: upper_torso
+    label: upper torso
+    vital: true
+    death_switch: heart
+  - id: lower_torso
+    label: lower torso
+  - id: dominant_arm
+    label: dominant arm
+    carrying: true
+  - id: off_arm
+    label: off arm
+    carrying: true
+  - id: dominant_hand
+    label: dominant hand
+    grip: true
+  - id: off_hand
+    label: off hand
+    grip: true
+  - id: leg
+    label: leg
+    mobility: true
+  - id: foot
+    label: foot
+    mobility: true
+extras: []

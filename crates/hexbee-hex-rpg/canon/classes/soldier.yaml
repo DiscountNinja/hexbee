@@ -1,0 +1,11 @@
+id: soldier
+label: Soldier
+vital_focus:
+  - upper_torso
+weapon_proficiency:
+  spear: trained
+  royal sword: trained
+  mace: novice
+morale_baseline: 1
+tags:
+  - military

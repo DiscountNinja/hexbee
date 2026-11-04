@@ -36,6 +36,20 @@ pub enum TalkFocus {
     Ambient(String),
 }
 
+/// Person vs interactable object for pronoun sticky address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkSelectKind {
+    Person,
+    Object,
+}
+
+/// Last successfully addressed talk focus (he/she/they/it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkSelector {
+    pub focus: TalkFocus,
+    pub kind: TalkSelectKind,
+}
+
 impl TalkFocus {
     pub fn display_name<'a>(&'a self, coord: &'a SceneCoordinator) -> &'a str {
         match self {
@@ -111,6 +125,8 @@ impl SceneSnapshot {
 pub struct SceneCoordinator {
     pub last_talk: Option<NpcId>,
     pub last_talk_ambient: Option<String>,
+    /// Pronoun sticky target (person/object) — cleared when target leaves.
+    pub talk_selector: Option<TalkSelector>,
     pub last_fingerprint: u64,
     pub ambient: Vec<AmbientNpc>,
     /// Locations that already received an ambient fill attempt.
@@ -123,35 +139,56 @@ impl SceneCoordinator {
     }
 
     pub fn visible_npcs(world: &WorldState) -> Vec<NpcId> {
-        match world.location {
-            Location::Outside => {
-                if world.dewr.alive {
-                    vec![NpcId::Dewr]
-                } else {
-                    vec![]
-                }
+        // Presence-driven: whoever's scene matches the acting seat's room.
+        let here = world.location;
+        let mut v = Vec::new();
+        for id in [NpcId::Dewr, NpcId::Sally, NpcId::Groll, NpcId::Dremis] {
+            let Some(rt) = world.npc(id) else {
+                continue;
+            };
+            if !rt.alive {
+                continue;
             }
-            Location::MainHall => {
-                let mut v = Vec::new();
-                if world.sally.alive {
-                    v.push(NpcId::Sally);
-                }
-                if world.groll.alive {
-                    v.push(NpcId::Groll);
-                }
-                if world.dewr.alive && world.player.dewr_scam_cleared {
+            // Door scam: Dewr is only on the porch until cleared.
+            if id == NpcId::Dewr && !world.player.dewr_scam_cleared {
+                if here == Location::Outside
+                    && (rt.scene == Location::Outside || rt.home == Location::Outside)
+                {
                     v.push(NpcId::Dewr);
                 }
-                v
+                continue;
             }
-            Location::StorageRoom => {
-                if world.dremis.alive {
-                    vec![NpcId::Dremis]
-                } else {
-                    vec![]
-                }
+            // After the scam, Outside still means porch; MainHall also sees Dewr while
+            // he loiters at Outside (legacy enter) until an activity moves him elsewhere.
+            if id == NpcId::Dewr
+                && world.player.dewr_scam_cleared
+                && here == Location::MainHall
+                && (rt.scene == Location::MainHall || rt.scene == Location::Outside)
+            {
+                v.push(NpcId::Dewr);
+                continue;
             }
-            Location::Kitchen | Location::Upstairs => vec![],
+            if rt.scene == here {
+                v.push(id);
+            }
+        }
+        v
+    }
+
+    /// Per-scene greeter / waiter / person in charge (mirrors `main:` in canon/scenes/*.yaml).
+    /// Returns a quest focus only when that NPC is still visible here.
+    pub fn scene_main(world: &WorldState) -> Option<TalkFocus> {
+        // Keep in sync with canon/scenes/{outside,main_hall,storage_room}.yaml `main:` fields.
+        let id = match world.location {
+            Location::Outside => NpcId::Dewr,
+            Location::MainHall => NpcId::Sally,
+            Location::StorageRoom => NpcId::Dremis,
+            Location::Kitchen | Location::Upstairs => return None,
+        };
+        if Self::visible_npcs(world).contains(&id) {
+            Some(TalkFocus::Quest(id))
+        } else {
+            None
         }
     }
 
@@ -263,6 +300,8 @@ impl SceneCoordinator {
         world.player.aura_cleared.hash(&mut h);
         world.player.has_amulet.hash(&mut h);
         world.player.has_password.hash(&mut h);
+        world.player.groll_rebuffed.hash(&mut h);
+        world.player.noticed_storage_seal.hash(&mut h);
         world.sword_offer_available.hash(&mut h);
         world.sword_offer_taken.hash(&mut h);
         for a in &self.ambient {
@@ -489,6 +528,31 @@ impl SceneCoordinator {
                 self.last_talk = None;
             }
         }
+        self.talk_selector = Some(TalkSelector {
+            focus: focus.clone(),
+            kind: TalkSelectKind::Person,
+        });
+    }
+
+    /// Selector focus when the target is still present in the scene.
+    pub fn selector_focus_if_present(&self, world: &WorldState) -> Option<TalkFocus> {
+        let sel = self.talk_selector.as_ref()?;
+        match &sel.focus {
+            TalkFocus::Quest(id) => {
+                if Self::visible_npcs(world).contains(id) {
+                    Some(TalkFocus::Quest(*id))
+                } else {
+                    None
+                }
+            }
+            TalkFocus::Ambient(id) => {
+                if self.find_ambient(world.location, id).is_some() {
+                    Some(TalkFocus::Ambient(id.clone()))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn clear_focus_if_absent(&mut self, world: &WorldState) {
@@ -501,6 +565,9 @@ impl SceneCoordinator {
             if self.find_ambient(world.location, last_a).is_none() {
                 self.last_talk_ambient = None;
             }
+        }
+        if self.selector_focus_if_present(world).is_none() {
+            self.talk_selector = None;
         }
     }
 
@@ -573,7 +640,13 @@ impl SceneCoordinator {
         if !player.has_password {
             return match world.location {
                 Location::Outside => "the open doorway, and the warmer light past it",
-                Location::MainHall if world.groll.alive => "the cloaked figure sitting apart from the noise",
+                Location::MainHall
+                    if world.groll.alive
+                        && !player.groll_rebuffed
+                        && !player.noticed_storage_seal =>
+                {
+                    "the cloaked figure sitting apart from the noise"
+                }
                 Location::MainHall => "a panel on the far wall that sits a little proud of the others",
                 Location::Kitchen => "the doorway back to the hall, where the noise thins in one corner",
                 Location::Upstairs => "the stairs down toward the quieter corner of the hall",
@@ -660,6 +733,12 @@ mod tests {
         world.player.dewr_scam_cleared = true;
         world.location = Location::MainHall;
         assert!(SceneCoordinator::spotlight(&world).contains("cloaked"));
+        world.player.groll_rebuffed = true;
+        assert!(SceneCoordinator::spotlight(&world).contains("panel"));
+        world.player.groll_rebuffed = false;
+        world.player.noticed_storage_seal = true;
+        assert!(SceneCoordinator::spotlight(&world).contains("panel"));
+        world.player.noticed_storage_seal = false;
         world.player.has_password = true;
         assert!(SceneCoordinator::spotlight(&world).contains("panel"));
         world.location = Location::StorageRoom;
@@ -677,6 +756,32 @@ mod tests {
         let snap = coord.snapshot(&world);
         assert_eq!(snap.visible_npcs, vec![NpcId::Dewr]);
         assert_eq!(snap.default_talk, Some(NpcId::Dewr));
+    }
+
+    #[test]
+    fn scene_main_mirrors_canon_when_alive() {
+        let mut world = WorldState::default();
+        assert_eq!(
+            SceneCoordinator::scene_main(&world),
+            Some(TalkFocus::Quest(NpcId::Dewr))
+        );
+        world.location = Location::MainHall;
+        world.player.dewr_scam_cleared = true;
+        assert_eq!(
+            SceneCoordinator::scene_main(&world),
+            Some(TalkFocus::Quest(NpcId::Sally))
+        );
+        world.sally.alive = false;
+        assert_eq!(SceneCoordinator::scene_main(&world), None);
+        world.location = Location::StorageRoom;
+        assert_eq!(
+            SceneCoordinator::scene_main(&world),
+            Some(TalkFocus::Quest(NpcId::Dremis))
+        );
+        world.dremis.alive = false;
+        assert_eq!(SceneCoordinator::scene_main(&world), None);
+        world.location = Location::Kitchen;
+        assert_eq!(SceneCoordinator::scene_main(&world), None);
     }
 
     #[test]

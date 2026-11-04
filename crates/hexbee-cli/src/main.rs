@@ -1,14 +1,16 @@
 //! Hexbee CLI — kernel-driven REPL with tavern hex module.
 
+mod llm_gate;
 mod ui;
 
 use hexbee_core::{init_logging, metrics_snapshot, Config};
 use hexbee_hex_cards::CardsHex;
 use hexbee_hex_rpg::TavernHex;
 use hexbee_kernel::{shell_route, Kernel};
-use hexbee_provider::{LlmClient, OllamaClient};
+use hexbee_provider::{DualOllamaClient, LlmClient};
 use tracing::{info, warn};
 
+use llm_gate::ensure_llm_or_exit;
 use ui::{draw_board, print_scroll_lines, scroll_tail, term_height, with_spinner, LineEditor};
 
 #[tokio::main]
@@ -25,28 +27,32 @@ async fn main() {
         }
     };
 
-    let llm = OllamaClient::new(&config.ollama_base_url, &config.ollama_model);
+    let llm = DualOllamaClient::new(
+        &config.ollama_base_url,
+        &config.ollama_model,
+        &config.ollama_dialog_model,
+    );
     let mut kernel = Kernel::new(config.clone());
     let mut editor = LineEditor::new().expect("readline editor");
 
-    kernel.refresh_ai_status(Some(&llm as &dyn LlmClient));
-    let model_line = if kernel.ai_online() {
-        format!(
-            "🤖 Model: {} @ {}",
-            config.ollama_model, config.ollama_base_url
-        )
+    // LLM is required — block until online or the operator cancels.
+    ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
+
+    let model_splash = if config.ollama_model == config.ollama_dialog_model {
+        kernel
+            .ai_status()
+            .splash_model_line(&config.ollama_base_url)
     } else {
         format!(
-            "🤖 Model: {} @ {} — <ai offline>",
-            config.ollama_model, config.ollama_base_url
+            "🤖 Classify: {} | Dialog: {} @ {}",
+            config.ollama_model, config.ollama_dialog_model, config.ollama_base_url
         )
     };
-
     let mut log = vec![
         "🐝 Hexbee v0.2 — kernel + store".into(),
-        model_line,
+        model_splash,
         format!("📜 Logs: {log_file}  (tail -f {log_file})"),
-        "📊 Type 'metrics' anytime. Kernel cmds: options, save, reset, actor, goal".into(),
+        "📊 Type 'metrics' anytime. Kernel cmds: options, save, reset, actor, goal, debug".into(),
         String::new(),
         "Say 🎮 Play Tavern or 🃏 Play Cards to begin. Auto-saves. Type `reset` for a fresh start.".into(),
     ];
@@ -69,11 +75,14 @@ async fn main() {
             continue;
         }
 
-        kernel.refresh_ai_status(Some(&llm as &dyn LlmClient));
+        ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
+        log[1] = kernel
+            .ai_status()
+            .splash_model_line(&config.ollama_base_url);
         draw_board(
             &kernel.board_title("Hexbee"),
             &log.join("\n"),
-            "💡 Play Tavern · Play Cards · help · reset · load <path> · metrics · quit",
+            "💡 Play Tavern · Play Cards · help · reset · load <path> · metrics · debug · quit",
             "",
         );
         let Some(line) = (match editor.prompt(&prompt_label) {
@@ -106,6 +115,7 @@ async fn main() {
         }
 
         if try_start_hex(&mut kernel, line, &mut editor) {
+            ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
             run_active_hex_turn(&mut kernel, &llm, &mut editor).await;
             if !kernel.has_active_hex() {
                 log.push("🎲 Returned from hex session.".into());
@@ -114,6 +124,7 @@ async fn main() {
             continue;
         }
 
+        ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
         match kernel.run_turn(line, Some(&llm as &dyn LlmClient)) {
             Ok(out) => {
                 if out.quit {
@@ -146,6 +157,16 @@ async fn main() {
 
 fn try_start_hex(kernel: &mut Kernel, line: &str, editor: &mut LineEditor) -> bool {
     let lower = line.to_lowercase();
+    if let Some(boot) = kernel.consume_scenario_boot(&lower) {
+        match boot {
+            "new" => {
+                let _ = reset_bundled_campaign();
+                start_tavern(kernel, editor);
+            }
+            _ => start_tavern(kernel, editor),
+        }
+        return kernel.has_active_hex();
+    }
     if let Some(route) = shell_route(line, &lower) {
         use hexbee_kernel::ShellRoute;
         match route {
@@ -156,6 +177,10 @@ fn try_start_hex(kernel: &mut Kernel, line: &str, editor: &mut LineEditor) -> bo
                     start_tavern(kernel, editor);
                 }
                 return true;
+            }
+            ShellRoute::ScenarioMenu => {
+                // Let kernel.run_turn paint the menu and set awaiting flag.
+                return false;
             }
             ShellRoute::LoadCampaign(path) => {
                 start_tavern_at(kernel, &path, editor);
@@ -175,11 +200,15 @@ fn is_reset_command(line: &str) -> bool {
 }
 
 fn reset_bundled_campaign() -> Result<(), String> {
-    let mut campaign = hexbee_store::Campaign::load(hexbee_hex_rpg::bundled_campaign_dir())
+    let mut campaign = hexbee_store::Campaign::load(hexbee_hex_rpg::bundled_workspace_dir())
         .map_err(|e| e.to_string())?;
     campaign.reset_progress();
+    let save = campaign.save_root.clone();
+    let _ = std::fs::remove_dir_all(save.join("scenes"));
+    let _ = std::fs::remove_dir_all(save.join("entities"));
+    let _ = std::fs::remove_file(save.join("dispositions.yaml"));
     campaign.save().map_err(|e| e.to_string())?;
-    info!("bundled campaign progress wiped");
+    info!("bundled session save wiped; canon pack kept");
     Ok(())
 }
 
@@ -205,7 +234,7 @@ fn start_cards(kernel: &mut Kernel) {
 fn start_tavern_at(kernel: &mut Kernel, path: &str, editor: &mut LineEditor) {
     let hex = TavernHex::new(&hexbee_store::Campaign::load(path).unwrap_or_else(|e| {
         warn!(%e, path, "campaign load failed, using bundled");
-        hexbee_store::Campaign::load(hexbee_hex_rpg::bundled_campaign_dir()).expect("bundled")
+        hexbee_store::Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).expect("bundled")
     }));
     if let Ok(campaign) = hexbee_store::Campaign::load(path) {
         if kernel.start_hex(Box::new(hex), campaign).is_ok() {
@@ -412,7 +441,8 @@ Current: {current}\n\n{catalog}\n\nEnter to keep current."
     build
 }
 
-async fn run_active_hex_turn(kernel: &mut Kernel, llm: &OllamaClient, editor: &mut LineEditor) {
+async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor: &mut LineEditor) {
+    ensure_llm_or_exit(kernel, llm, editor);
     let resuming = kernel.is_resumed_session();
     with_spinner("setting the scene", async {
         kernel.prepare_scene(Some(llm as &dyn LlmClient));
@@ -465,6 +495,8 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &OllamaClient, editor: &m
             break;
         }
 
+        ensure_llm_or_exit(kernel, llm, editor);
+
         let prompt = format!("hexbee [{}]>", kernel.hex_id().unwrap_or("hex"));
         let Some(line) = (match editor.prompt(&prompt) {
             Ok(v) => v,
@@ -493,17 +525,50 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &OllamaClient, editor: &m
 
         let feed_before = feed.len();
 
+        ensure_llm_or_exit(kernel, llm, editor);
         let turn = with_spinner(
             "waiting on the model",
             async { kernel.run_turn(line, Some(llm as &dyn LlmClient)) },
         )
         .await;
 
+        // Mid-session death: re-probe after the turn; gate if the API is gone.
+        kernel.refresh_ai_status(Some(llm as &dyn LlmClient));
+        if !kernel.ai_online() {
+            feed.push("Language model unavailable.".into());
+            print_scroll_lines(&feed[feed_printed..], &kernel.player_display_name());
+            feed_printed = feed.len();
+            ensure_llm_or_exit(kernel, llm, editor);
+        }
+
         match turn {
             Ok(out) => {
                 if out.quit {
                     kernel.end_session();
                     break;
+                }
+                if out.fog_gate {
+                    feed.clear();
+                    feed_printed = 0;
+                    feed.push(out.lines.iter().find(|l| l.contains("Press space")).cloned().unwrap_or_else(|| {
+                        "⏸ Press space to begin turn.".into()
+                    }));
+                    refresh_hex_page(&sticky, &feed, kernel);
+                    feed_printed = feed.len();
+                    let _ = editor.prompt("press space");
+                    feed.clear();
+                    feed_printed = 0;
+                    sticky = kernel.sticky_header(false);
+                    // Remaining turn lines after the gate (now-playing + any leftover).
+                    let rest: Vec<_> = out
+                        .lines
+                        .into_iter()
+                        .filter(|l| !l.contains("Press space"))
+                        .collect();
+                    push_turn_lines(&mut feed, &rest);
+                    refresh_hex_page(&sticky, &feed, kernel);
+                    feed_printed = feed.len();
+                    continue;
                 }
                 push_turn_lines(&mut feed, &out.lines);
                 if out.reset {
@@ -529,7 +594,13 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &OllamaClient, editor: &m
                     break;
                 }
             }
-            Err(e) => feed.push(format!("⚠️ {e}")),
+            Err(e) => {
+                feed.push(format!("⚠️ {e}"));
+                kernel.refresh_ai_status(Some(llm as &dyn LlmClient));
+                if !kernel.ai_online() {
+                    ensure_llm_or_exit(kernel, llm, editor);
+                }
+            }
         }
 
         if feed.len() == feed_before {

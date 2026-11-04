@@ -1,10 +1,28 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::activity::{Activity, ActorStance, home_for};
+use crate::combat::{
+    DiseaseSheet, InjurySheet, InventoryCharges, MoraleBoard, ResourceConfig, ResourceSheet,
+    SceneDistances, SceneHazard, SchoolEffect, SkillRanks,
+};
+use crate::progress::ExpSpentLedger;
 use crate::weapons::Weapon;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Hot-seat honesty: allied (PvE) vs antagonistic (PvP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TableMode {
+    #[default]
+    Pve,
+    Pvp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Location {
     /// Street / porch in front of the tavern door.
+    #[default]
     Outside,
     MainHall,
     Kitchen,
@@ -157,6 +175,32 @@ pub struct PlayerState {
     pub met_dewr: bool,
     /// Dewr's door-tax scam has been paid, called out, or fought through.
     pub dewr_scam_cleared: bool,
+    /// Groll dismissed vague banter — hall spotlight may shift to the sealed panel.
+    #[serde(default)]
+    pub groll_rebuffed: bool,
+    /// Player noticed the proud wall panel / storage seam (explore lead for Groll).
+    #[serde(default)]
+    pub noticed_storage_seal: bool,
+    /// Open wounds / scars — empty means healthy.
+    #[serde(default)]
+    pub injuries: InjurySheet,
+    #[serde(default)]
+    pub diseases: DiseaseSheet,
+    #[serde(default)]
+    pub resources: ResourceSheet,
+    /// Off-hand weapon when dual-wielding.
+    #[serde(default)]
+    pub off_hand: Option<Weapon>,
+    #[serde(default)]
+    pub dual_wield_proficient: bool,
+    #[serde(default)]
+    pub mounted: bool,
+    /// Per-item charges, quiver, skill slots — program-owned.
+    #[serde(default)]
+    pub gear_charges: InventoryCharges,
+    /// School / weapon / trap proficiency ranks (Destruction school ≠ pistol).
+    #[serde(default)]
+    pub skill_ranks: SkillRanks,
 }
 
 impl PlayerState {
@@ -186,6 +230,16 @@ impl Default for PlayerState {
             aura_cleared: false,
             met_dewr: false,
             dewr_scam_cleared: false,
+            groll_rebuffed: false,
+            noticed_storage_seal: false,
+            injuries: InjurySheet::default(),
+            diseases: DiseaseSheet::default(),
+            resources: ResourceSheet::default(),
+            off_hand: None,
+            dual_wield_proficient: false,
+            mounted: false,
+            gear_charges: InventoryCharges::default(),
+            skill_ranks: SkillRanks::default(),
         }
     }
 }
@@ -197,6 +251,24 @@ pub struct NpcRuntime {
     pub max_hp: i32,
     pub weapon: Weapon,
     pub alive: bool,
+    /// Current room — program-owned presence.
+    #[serde(default)]
+    pub scene: Location,
+    /// Duty / home room.
+    #[serde(default)]
+    pub home: Location,
+    #[serde(default)]
+    pub activity: Activity,
+    #[serde(default)]
+    pub stance: ActorStance,
+    #[serde(default)]
+    pub injuries: InjurySheet,
+    #[serde(default)]
+    pub diseases: DiseaseSheet,
+    #[serde(default)]
+    pub factions: Vec<String>,
+    #[serde(default)]
+    pub size: crate::combat::CreatureSize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +300,36 @@ pub struct WorldState {
     /// Attitude, heat, time, declared runtime flags — not canon truth.
     #[serde(flatten)]
     pub situation: crate::worlds::Situation,
+    /// Soft scene distances for combat / interaction (no grid).
+    #[serde(default)]
+    pub distances: SceneDistances,
+    #[serde(default)]
+    pub morale: MoraleBoard,
+    #[serde(default)]
+    pub resource_config: ResourceConfig,
+    /// Last committed combat round log (for LLM narration).
+    #[serde(default)]
+    pub last_combat_log: String,
+    /// Typed school effects (illusion / conjuration / alteration) — program-owned.
+    #[serde(default)]
+    pub school_effects: Vec<SchoolEffect>,
+    /// Ward / trap hazards in the scene.
+    #[serde(default)]
+    pub hazards: Vec<SceneHazard>,
+    /// Per-reference EXP spent this world playthrough (pools refill on new session).
+    #[serde(default)]
+    pub exp_spent: ExpSpentLedger,
+    /// Scene id slug → mark ids (`body`, `dirty`, `alarm`, …).
+    #[serde(default)]
+    pub scene_marks: HashMap<String, Vec<String>>,
+    /// Per seated actor id → room (multi-PC). Acting seat syncs to [`location`].
+    #[serde(default)]
+    pub seat_scenes: HashMap<String, Location>,
+    #[serde(default)]
+    pub table_mode: TableMode,
+    /// When false, hydrate quest NPC home/scene from tavern defaults (old saves).
+    #[serde(default)]
+    pub presence_ready: bool,
 }
 
 impl Default for WorldState {
@@ -241,6 +343,14 @@ impl Default for WorldState {
                 max_hp: 20,
                 weapon: Weapon::BattleAxe,
                 alive: true,
+                scene: Location::StorageRoom,
+                home: Location::StorageRoom,
+                activity: Activity::Idle,
+                stance: ActorStance::default(),
+                injuries: InjurySheet::default(),
+                diseases: DiseaseSheet::default(),
+                factions: vec!["storage".into()],
+                size: crate::combat::CreatureSize::Medium,
             },
             dewr: NpcRuntime {
                 id: NpcId::Dewr,
@@ -248,6 +358,14 @@ impl Default for WorldState {
                 max_hp: 8,
                 weapon: Weapon::Knife,
                 alive: true,
+                scene: Location::Outside,
+                home: Location::Outside,
+                activity: Activity::Idle,
+                stance: ActorStance::default(),
+                injuries: InjurySheet::default(),
+                diseases: DiseaseSheet::default(),
+                factions: vec!["door_goblins".into()],
+                size: crate::combat::CreatureSize::Small,
             },
             groll: NpcRuntime {
                 id: NpcId::Groll,
@@ -255,6 +373,14 @@ impl Default for WorldState {
                 max_hp: 8,
                 weapon: Weapon::Mace,
                 alive: true,
+                scene: Location::MainHall,
+                home: Location::MainHall,
+                activity: Activity::Idle,
+                stance: ActorStance::default(),
+                injuries: InjurySheet::default(),
+                diseases: DiseaseSheet::default(),
+                factions: vec![],
+                size: crate::combat::CreatureSize::Medium,
             },
             sally: NpcRuntime {
                 id: NpcId::Sally,
@@ -262,6 +388,14 @@ impl Default for WorldState {
                 max_hp: 8,
                 weapon: Weapon::None,
                 alive: true,
+                scene: Location::MainHall,
+                home: Location::MainHall,
+                activity: Activity::Idle,
+                stance: ActorStance::default(),
+                injuries: InjurySheet::default(),
+                diseases: DiseaseSheet::default(),
+                factions: vec!["tavern_staff".into()],
+                size: crate::combat::CreatureSize::Medium,
             },
             sword_offer_available: true,
             sword_offer_taken: false,
@@ -272,6 +406,17 @@ impl Default for WorldState {
             round_gone: Vec::new(),
             round_log: Vec::new(),
             situation: crate::worlds::Situation::default(),
+            distances: SceneDistances::default(),
+            morale: MoraleBoard::default(),
+            resource_config: ResourceConfig::default(),
+            last_combat_log: String::new(),
+            school_effects: Vec::new(),
+            hazards: Vec::new(),
+            exp_spent: ExpSpentLedger::default(),
+            scene_marks: HashMap::new(),
+            seat_scenes: HashMap::new(),
+            table_mode: TableMode::Pve,
+            presence_ready: true,
         }
     }
 }
@@ -299,5 +444,101 @@ impl WorldState {
             // Canon sheet flags (sworn_silent, etc.) — seed only, not runtime minted.
             self.situation.seed_canon_npc_flag(npc, flag);
         }
+    }
+
+    /// Hydrate quest NPC rooms from tavern homes when loading older saves.
+    pub fn ensure_presence(&mut self) {
+        if self.presence_ready {
+            return;
+        }
+        for (rt, id) in [
+            (&mut self.dewr, NpcId::Dewr),
+            (&mut self.sally, NpcId::Sally),
+            (&mut self.groll, NpcId::Groll),
+            (&mut self.dremis, NpcId::Dremis),
+        ] {
+            let home = home_for(id);
+            rt.home = home;
+            // Outside is the serde default for missing fields — treat as unset for non-Dewr.
+            if matches!(id, NpcId::Dewr) {
+                if rt.scene == Location::Outside || rt.scene == home {
+                    rt.scene = home;
+                }
+            } else if rt.scene == Location::Outside {
+                rt.scene = home;
+            }
+        }
+        if self.player.dewr_scam_cleared && self.dewr.alive {
+            // After scam clear, Dewr may loiter in the hall (legacy visible_npcs).
+            if self.dewr.scene == Location::Outside {
+                self.dewr.scene = Location::MainHall;
+            }
+        }
+        self.presence_ready = true;
+    }
+
+    pub fn npc(&self, id: NpcId) -> Option<&NpcRuntime> {
+        match id {
+            NpcId::Dewr => Some(&self.dewr),
+            NpcId::Sally => Some(&self.sally),
+            NpcId::Groll => Some(&self.groll),
+            NpcId::Dremis => Some(&self.dremis),
+            NpcId::Patron | NpcId::Goblin => None,
+        }
+    }
+
+    pub fn npc_mut(&mut self, id: NpcId) -> Option<&mut NpcRuntime> {
+        match id {
+            NpcId::Dewr => Some(&mut self.dewr),
+            NpcId::Sally => Some(&mut self.sally),
+            NpcId::Groll => Some(&mut self.groll),
+            NpcId::Dremis => Some(&mut self.dremis),
+            NpcId::Patron | NpcId::Goblin => None,
+        }
+    }
+
+    pub fn scene_slug(loc: Location) -> &'static str {
+        match loc {
+            Location::Outside => "outside",
+            Location::MainHall => "main_hall",
+            Location::Kitchen => "kitchen",
+            Location::Upstairs => "upstairs",
+            Location::StorageRoom => "storage_room",
+        }
+    }
+
+    pub fn marks_at(&self, loc: Location) -> Vec<String> {
+        self.scene_marks
+            .get(Self::scene_slug(loc))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn add_mark(&mut self, loc: Location, mark: &str) {
+        let key = Self::scene_slug(loc).to_string();
+        let entry = self.scene_marks.entry(key).or_default();
+        if !entry.iter().any(|m| m == mark) {
+            entry.push(mark.to_string());
+        }
+    }
+
+    pub fn clear_mark(&mut self, loc: Location, mark: &str) {
+        let key = Self::scene_slug(loc);
+        if let Some(entry) = self.scene_marks.get_mut(key) {
+            entry.retain(|m| m != mark);
+        }
+    }
+
+    /// Sync acting seat room into [`location`] (and seat map).
+    pub fn set_acting_seat_scene(&mut self, actor_id: &str, loc: Location) {
+        self.location = loc;
+        self.seat_scenes.insert(actor_id.to_string(), loc);
+    }
+
+    pub fn seat_scene(&self, actor_id: &str) -> Location {
+        self.seat_scenes
+            .get(actor_id)
+            .copied()
+            .unwrap_or(self.location)
     }
 }

@@ -34,7 +34,7 @@ pub struct LexiconEntryRaw {
 
 impl LexiconDoc {
     pub fn bundled() -> Self {
-        let raw = include_str!("../../campaign/lexicon.json");
+        let raw = include_str!("../../canon/lexicon.json");
         serde_json::from_str(raw).expect("bundled lexicon.json")
     }
 

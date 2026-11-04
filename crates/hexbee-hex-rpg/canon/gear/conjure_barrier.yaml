@@ -1,0 +1,18 @@
+id: conjure_barrier
+label: conjured barrier
+weapon: false
+use_ammo: true
+charges: 1
+reloadable: false
+range_bands: [here, near]
+school: conjuration
+skill: school:conjuration
+combat_description: "Solid mass fills the doorway — temporary, often clear."
+spend: charge
+school_stats:
+  kind: conjuration
+  form_id: barrier
+  solidity: barrier
+  duration_turns: 6
+  transparent: true
+  hp_or_soak: 10

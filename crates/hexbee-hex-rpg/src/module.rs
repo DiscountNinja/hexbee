@@ -22,6 +22,9 @@ impl TavernHex {
             &campaign.goals,
             &campaign.state.runtime,
         ));
+        game.world.ensure_presence();
+        game.world
+            .set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
         Self {
             game,
@@ -30,7 +33,7 @@ impl TavernHex {
     }
 
     pub fn open_bundled() -> (Self, Campaign) {
-        let campaign = Campaign::load(bundled_campaign_dir()).expect("bundled campaign");
+        let campaign = Campaign::load(bundled_workspace_dir()).expect("bundled campaign");
         let hex = Self::new(&campaign);
         (hex, campaign)
     }
@@ -45,6 +48,9 @@ impl TavernHex {
             &campaign.goals,
             &campaign.state.runtime,
         ));
+        game.world.ensure_presence();
+        game.world
+            .set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
         self.game = game;
         self.intro_shown = false;
@@ -78,9 +84,19 @@ impl TavernHex {
     }
 }
 
-/// Path to bundled campaign shipped with hexbee-hex-rpg.
+/// Crate root: `canon/` pack + `saves/` sessions.
+pub fn bundled_workspace_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Authored pack root (`canon/`).
 pub fn bundled_campaign_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("campaign")
+    bundled_workspace_dir().join("canon")
+}
+
+/// Default session save root.
+pub fn bundled_save_dir() -> std::path::PathBuf {
+    bundled_workspace_dir().join("saves").join("default")
 }
 
 impl HexModule for TavernHex {
@@ -94,6 +110,7 @@ impl HexModule for TavernHex {
         intent: &Intent,
     ) -> Result<HexOutput, String> {
         hexbee_core::metrics::inc_rpg_turn();
+        self.game.set_acting_seat(&ctx.actor_id);
         self.game.set_goal_nudge(crate::organs::GmOrgan::next_open(
             &ctx.campaign.goals,
             &ctx.campaign.state.runtime,
@@ -110,13 +127,17 @@ impl HexModule for TavernHex {
             let events = futures_helper(&mut self.game, &intent.raw, ctx.llm)?;
             let mut lines = Vec::new();
             for event in events {
-                if let GameEvent::Narration(text) = event {
-                    for part in text.split('\n') {
-                        let part = part.trim();
-                        if !part.is_empty() {
-                            lines.push(part.to_string());
+                match event {
+                    GameEvent::Narration(text) => {
+                        for part in text.split('\n') {
+                            let part = part.trim();
+                            if !part.is_empty() {
+                                lines.push(part.to_string());
+                            }
                         }
                     }
+                    GameEvent::Debug(msg) => lines.push(format!("🔧 {msg}")),
+                    GameEvent::Ended(_) => {}
                 }
             }
             self.flush_world(ctx.campaign);
@@ -138,6 +159,7 @@ impl HexModule for TavernHex {
         let mut ended = false;
         let mut narration = None;
 
+        let mut organ_trace = Vec::new();
         for event in events {
             match event {
                 GameEvent::Narration(text) => {
@@ -148,6 +170,10 @@ impl HexModule for TavernHex {
                             lines.push(part.to_string());
                         }
                     }
+                }
+                GameEvent::Debug(msg) => {
+                    organ_trace.push(msg.clone());
+                    lines.push(format!("🔧 {msg}"));
                 }
                 GameEvent::Ended(end) => {
                     ended = true;
@@ -164,12 +190,14 @@ impl HexModule for TavernHex {
         }
 
         let mut actor_patches = Vec::new();
+        let mut fog_gate = false;
         if !ended && self.game.line_spends_turn(input) {
             let summary = turn_summary(&ctx.actor_id, input, &lines);
             let extra = self.advance_table(ctx, &summary);
             narration = compose_narration(narration, extra.narration);
             lines.extend(extra.lines);
             actor_patches = extra.patches;
+            fog_gate = extra.fog_gate;
         }
 
         self.flush_world(ctx.campaign);
@@ -180,14 +208,9 @@ impl HexModule for TavernHex {
             lines,
             patches,
             narration,
-            organ_trace: vec![
-                "purpose".into(),
-                "legality".into(),
-                "check".into(),
-                "director".into(),
-                "narrator".into(),
-            ],
+            organ_trace,
             ended,
+            fog_gate,
         })
     }
 
@@ -206,6 +229,7 @@ impl HexModule for TavernHex {
             narration: extra.narration,
             organ_trace: vec!["round".into()],
             ended: false,
+            fog_gate: extra.fog_gate,
         }))
     }
 
@@ -363,12 +387,14 @@ struct TableAdvance {
     lines: Vec<String>,
     patches: Vec<hexbee_store::StorePatch>,
     narration: Option<String>,
+    fog_gate: bool,
 }
 
 impl TavernHex {
     fn advance_table(&mut self, ctx: &mut HexContext<'_>, summary: &str) -> TableAdvance {
         let seats = crate::rounds::seat_ids(ctx.campaign);
         let actor = ctx.actor_id.clone();
+        let prev_actor = actor.clone();
         let step = crate::rounds::finish_spent_seat(
             &mut self.game,
             &actor,
@@ -382,6 +408,7 @@ impl TavernHex {
                 lines: Vec::new(),
                 patches: Vec::new(),
                 narration: None,
+                fog_gate: false,
             };
         }
         let narration = if step.closed {
@@ -391,18 +418,27 @@ impl TavernHex {
         };
         let mut lines = step.round_lines;
         let mut patches = Vec::new();
+        let mut fog_gate = false;
         if step.next_actor != ctx.campaign.state.current_actor {
+            let next = step.next_actor.clone();
+            // Sync next seat's room onto world.location for visibility.
+            let next_loc = self.game.world.seat_scene(&next);
+            self.game.world.set_acting_seat_scene(&next, next_loc);
+            fog_gate = crate::fog::needs_fog_gate_world(&self.game.world, &prev_actor, &next);
+            if fog_gate {
+                lines.push(format!("⏸ {}", crate::fog::fog_gate_prompt()));
+            }
             let label = actor_label(
                 ctx.campaign,
-                &step.next_actor,
+                &next,
                 self.game.player_display_name(),
             );
             lines.push(format!("🎭 Now playing as {label}."));
             patches.push(hexbee_store::StorePatch::set_str(
                 "state.current_actor",
-                &step.next_actor,
+                &next,
             ));
-            ctx.campaign.state.current_actor = step.next_actor;
+            ctx.campaign.state.current_actor = next;
             ctx.campaign.dirty = true;
         }
         TableAdvance {
@@ -410,6 +446,7 @@ impl TavernHex {
             lines,
             patches,
             narration,
+            fog_gate,
         }
     }
 }

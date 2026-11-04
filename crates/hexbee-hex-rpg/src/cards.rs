@@ -34,6 +34,30 @@ impl CharacterCard {
         format!("{}: {}, {}", self.name, temper, self.voice)
     }
 
+    /// Dialog-facing card slice for Actor (~240 chars): voice, temper, likes/taboos.
+    pub fn dialog_digest(&self) -> String {
+        let temper = first_sentence(self.temperament.trim(), 80);
+        let likes = self.likes.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        let taboos = self.taboos.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        let mut s = format!(
+            "{} | voice: {} | temper: {}",
+            self.name,
+            first_sentence(self.voice.trim(), 60),
+            temper
+        );
+        if !likes.is_empty() {
+            s.push_str(&format!(" | likes: {likes}"));
+        }
+        if !taboos.is_empty() {
+            s.push_str(&format!(" | avoids: {taboos}"));
+        }
+        if s.chars().count() > 240 {
+            s.chars().take(239).collect::<String>() + "…"
+        } else {
+            s
+        }
+    }
+
     /// Name plus one-line look — for scene presence prompts.
     pub fn description_tag(&self) -> String {
         let desc = first_sentence(self.description.trim(), 100);
@@ -96,12 +120,12 @@ impl CharacterCard {
 const DEWR: &str = r#"
 id = "dewr"
 name = "Dewr"
-temperament = "snarky, unhelpful, picks fights but backs down when challenged"
+temperament = "coward: snarky, unhelpful, blusters at soft marks then folds when challenged"
 description = "A goblin loitering at the tavern door, palm out, knife at his belt. He wants coin before anyone passes."
 voice = "short, mocking, crude"
 weapon = "knife"
-likes = ["trouble", "insults", "easy coin"]
-taboos = ["admitting fear unless challenged", "admitting his toll is a lie unless caught"]
+likes = ["insults", "easy coin", "bullying the weak"]
+taboos = ["admitting he is a coward unless cornered", "admitting his toll is a lie unless caught"]
 "#;
 
 const SALLY: &str = r#"
@@ -207,5 +231,16 @@ mod tests {
             !after_em.ends_with(" a") && !after_em.ends_with(" the"),
             "mid-word/awkward cut: {tag}"
         );
+    }
+
+    #[test]
+    fn dialog_digest_includes_voice_and_likes() {
+        let cards = load_builtin_cards();
+        let sally = card_for(&cards, NpcId::Sally).unwrap();
+        let dig = sally.dialog_digest();
+        assert!(dig.contains("Sally"), "got {dig}");
+        assert!(dig.contains("voice:"), "got {dig}");
+        assert!(dig.contains("likes:") || dig.contains("tips"), "got {dig}");
+        assert!(dig.chars().count() <= 240, "got len {}", dig.chars().count());
     }
 }

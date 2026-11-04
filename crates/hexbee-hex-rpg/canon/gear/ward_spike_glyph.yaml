@@ -1,0 +1,19 @@
+id: ward_spike_glyph
+label: spike glyph
+weapon: false
+use_ammo: true
+charges: 1
+reloadable: false
+range_bands: [here, near]
+school: ward
+skill: school:ward
+combat_description: "A ward glyph waits — spikes for whoever enters."
+spend: charge
+school_stats:
+  kind: ward
+  hazard: stab
+  trigger: enter
+  duration_turns: 10
+  aoe_band: here
+  damage_type: penetrate
+  dice: d8

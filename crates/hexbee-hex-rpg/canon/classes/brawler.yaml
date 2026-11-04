@@ -1,0 +1,8 @@
+id: brawler
+label: Brawler
+vital_focus: []
+weapon_proficiency:
+  unarmed: adept
+morale_baseline: 1
+tags:
+  - brawler

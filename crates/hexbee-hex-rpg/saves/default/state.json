@@ -1,0 +1,202 @@
+{
+  "current_scene": "main_hall",
+  "current_actor": "pc",
+  "continue_budget": 1,
+  "rng_seed": null,
+  "clock": 0,
+  "runtime": {
+    "attitude": {},
+    "check_fail_counts": {
+      "dewr_intimidate": 1
+    },
+    "clock_beats": 33,
+    "dewr": {
+      "alive": true,
+      "diseases": {
+        "tracks": []
+      },
+      "factions": [
+        "door_goblins"
+      ],
+      "hp": 8,
+      "id": "Dewr",
+      "injuries": {
+        "injuries": [],
+        "missing": [],
+        "pain_total": 0,
+        "scars": [],
+        "unconscious": false
+      },
+      "max_hp": 8,
+      "size": "small",
+      "weapon": "Knife"
+    },
+    "discovered_props": [],
+    "discovered_soft": [
+      "main_hall_kitty"
+    ],
+    "distances": {
+      "center": {},
+      "from": {},
+      "pairwise": {},
+      "prop_tags": {}
+    },
+    "dremis": {
+      "alive": true,
+      "diseases": {
+        "tracks": []
+      },
+      "factions": [
+        "storage"
+      ],
+      "hp": 20,
+      "id": "Dremis",
+      "injuries": {
+        "injuries": [],
+        "missing": [],
+        "pain_total": 0,
+        "scars": [],
+        "unconscious": false
+      },
+      "max_hp": 20,
+      "size": "medium",
+      "weapon": "BattleAxe"
+    },
+    "exp_spent": {
+      "grants": {
+        "dewr": 1
+      },
+      "spent": {
+        "dewr": 2
+      }
+    },
+    "first_talk_pending": false,
+    "groll": {
+      "alive": true,
+      "diseases": {
+        "tracks": []
+      },
+      "factions": [],
+      "hp": 8,
+      "id": "Groll",
+      "injuries": {
+        "injuries": [],
+        "missing": [],
+        "pain_total": 0,
+        "scars": [],
+        "unconscious": false
+      },
+      "max_hp": 8,
+      "size": "medium",
+      "weapon": "Mace"
+    },
+    "hazards": [],
+    "last_combat_log": "",
+    "location": "MainHall",
+    "morale": {
+      "by_id": {}
+    },
+    "npc_flags": {},
+    "player": {
+      "aura_cleared": false,
+      "build": {
+        "abilities": {
+          "cha": 15,
+          "con": 13,
+          "dex": 12,
+          "int": 8,
+          "str": 10,
+          "wis": 14
+        },
+        "preset": "face",
+        "proficiency_bonus": 2,
+        "skills": [
+          "sleight_of_hand",
+          "stealth",
+          "investigation",
+          "insight"
+        ]
+      },
+      "dewr_backed_down": true,
+      "dewr_scam_cleared": true,
+      "diseases": {
+        "tracks": []
+      },
+      "dual_wield_proficient": false,
+      "gear_charges": {
+        "items": {},
+        "mana": 0,
+        "reagents": {},
+        "skill_slot_cap": 0,
+        "skill_slots": 0
+      },
+      "gold": 100,
+      "groll_rebuffed": true,
+      "has_amulet": false,
+      "has_password": false,
+      "hp": 10,
+      "injuries": {
+        "injuries": [],
+        "missing": [],
+        "pain_total": 0,
+        "scars": [],
+        "unconscious": false
+      },
+      "max_hp": 10,
+      "met_dewr": true,
+      "mounted": false,
+      "name": "Jules",
+      "noticed_storage_seal": false,
+      "off_hand": null,
+      "resources": {
+        "ammo": 0,
+        "fatigue": 0,
+        "hunger": 0,
+        "mana": 0
+      },
+      "sally_charmed": false,
+      "sally_tip_discount": false,
+      "skill_ranks": {
+        "schools": {},
+        "trap": "untrained",
+        "weapons": {}
+      },
+      "weapon": "Knife"
+    },
+    "resource_config": {
+      "starting_ammo": 20,
+      "starting_mana": 10,
+      "survival": false,
+      "track_ammo": false,
+      "track_mana": false
+    },
+    "round_gone": [],
+    "round_log": [],
+    "sally": {
+      "alive": true,
+      "diseases": {
+        "tracks": []
+      },
+      "factions": [
+        "tavern_staff"
+      ],
+      "hp": 8,
+      "id": "Sally",
+      "injuries": {
+        "injuries": [],
+        "missing": [],
+        "pain_total": 0,
+        "scars": [],
+        "unconscious": false
+      },
+      "max_hp": 8,
+      "size": "medium",
+      "weapon": "None"
+    },
+    "scene_heat": 0,
+    "school_effects": [],
+    "soft_resolved": [],
+    "sword_offer_available": true,
+    "sword_offer_taken": false
+  }
+}

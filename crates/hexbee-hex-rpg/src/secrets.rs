@@ -74,7 +74,7 @@ pub struct SecretsCatalog {
 
 impl SecretsCatalog {
     pub fn bundled() -> Self {
-        let raw = include_str!("../campaign/secrets.yaml");
+        let raw = include_str!("../canon/secrets.yaml");
         let doc: SecretsDoc = serde_yaml::from_str(raw).expect("bundled secrets.yaml");
         Self { doc }
     }

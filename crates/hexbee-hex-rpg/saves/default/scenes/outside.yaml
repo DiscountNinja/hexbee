@@ -1,0 +1,10 @@
+id: outside
+source: canon
+interests:
+- id: dewr
+  kind: character
+  label: goblin at the door
+  ref: dewr
+- id: tavern_door
+  kind: object
+  label: tavern door

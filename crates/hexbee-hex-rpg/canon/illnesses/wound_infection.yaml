@@ -1,0 +1,6 @@
+id: wound_infection
+label: Wound infection
+deadly: true
+progress_every: 8
+treat_every: 6
+natural_immunity_per_tick: 1

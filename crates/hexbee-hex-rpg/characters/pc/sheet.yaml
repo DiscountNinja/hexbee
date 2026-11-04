@@ -1,0 +1,56 @@
+id: pc
+name: You
+level: 6
+xp: 252
+xp_into_level: 71
+build:
+  abilities:
+    str: 10
+    dex: 12
+    con: 13
+    int: 8
+    wis: 14
+    cha: 15
+  skills:
+  - persuasion
+  - deception
+  - insight
+  - performance
+  proficiency_bonus: 2
+  preset: face
+skill_ranks:
+  schools: {}
+  weapons:
+    knife: expert
+  trap: untrained
+skill_progress:
+  srd:persuasion: 1
+  srd:intimidation: 6
+  weapon:knife: 59
+specialties: []
+injuries:
+  injuries:
+  - id: w_1_upper_torso
+    location: upper_torso
+    mechanism: cut
+    severity: light
+    pain: 1
+    flags: []
+    heal: 0
+  scars: []
+  missing: []
+  unconscious: false
+  pain_total: 1
+gold: 100
+weapon: Knife
+off_hand: null
+gear_charges:
+  items: {}
+  reagents: {}
+  skill_slots: 0
+  skill_slot_cap: 0
+  mana: 0
+inventory: []
+pending_asi: 5
+dual_wield_proficient: false
+mounted: false

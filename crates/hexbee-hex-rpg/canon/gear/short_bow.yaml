@@ -1,0 +1,19 @@
+id: short_bow
+label: short bow
+weapon: true
+use_ammo: true
+charges: 0
+reloadable: true
+range_bands: [near, mid, far]
+school: destruction
+skill: weapon:bow
+combat_description: null
+spend: charge
+school_stats:
+  kind: destruction
+  damage_type: penetrate
+  dice: d8
+  bolts: 1
+  projectile: arrow
+  aoe: false
+  location_rolls: 1

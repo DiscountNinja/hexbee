@@ -503,6 +503,8 @@ pub fn missing_entity_line(name: &str) -> String {
     }
 }
 
+/// Name-list quiz for ambiguous talk (unused on the live undirected path — ignore beat / Director).
+#[allow(dead_code)]
 pub fn talk_unbound_line(world: &WorldState, scene: &SceneCoordinator) -> String {
     let mut names: Vec<String> = SceneCoordinator::visible_npcs(world)
         .iter()
@@ -797,9 +799,10 @@ mod tests {
         w.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
-        assert_eq!(
-            detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc).as_deref(),
-            Some("sleeping")
+        let missing = detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc);
+        assert!(
+            matches!(missing.as_deref(), Some("sleeping" | "kitty")),
+            "undiscovered kitty stays missing, got {missing:?}"
         );
     }
 

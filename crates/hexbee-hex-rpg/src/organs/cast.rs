@@ -369,7 +369,10 @@ pub fn speech_to_npc(player_line: &str, npc_name: &str) -> String {
         format!("hi {name}"),
         format!("hello {name}"),
         format!("say to {name}"),
+        format!("tell {name}"),
         format!("talk to {name}"),
+        format!("speak to {name}"),
+        format!("speak with {name}"),
         name,
     ];
     for prefix in prefixes {
@@ -382,6 +385,97 @@ pub fn speech_to_npc(player_line: &str, npc_name: &str) -> String {
         }
     }
     speech.trim().to_string()
+}
+
+/// When the player already wrote dialog (quotes, `say to X:`, or content past a bare
+/// address), return that utterance. `None` means a bare `talk to {npc}` — invent PC speech.
+pub fn authored_player_speech(player_line: &str, npc_name: &str) -> Option<String> {
+    let trimmed = player_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Quoted speech is always authored when present.
+    if trimmed.contains('"') {
+        let parts = split_player_line(trimmed);
+        let raw = if parts.speech.is_empty() {
+            trimmed
+        } else {
+            parts.speech.as_str()
+        };
+        let s = speech_to_npc(raw, npc_name);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+
+    // `say to Groll: …` / any `address: content`
+    if let Some((before, after)) = trimmed.split_once(':') {
+        let after = after.trim();
+        if !after.is_empty() {
+            let before_l = before.to_lowercase();
+            if before_l.contains("say")
+                || before_l.contains("tell")
+                || before_l.contains("ask")
+                || before_l.contains("talk")
+                || before_l.contains("speak")
+            {
+                let s = speech_to_npc(after, npc_name);
+                return Some(if s.is_empty() {
+                    after.to_string()
+                } else {
+                    s
+                });
+            }
+        }
+    }
+
+    // Bare address to a name or epithet (`talk to groll`, `talk to the cloaked figure`).
+    if is_bare_address_line(trimmed) {
+        return None;
+    }
+
+    let stripped = speech_to_npc(trimmed, npc_name);
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped)
+}
+
+/// True for address-only lines with no real spoken content after the verb+target.
+fn is_bare_address_line(line: &str) -> bool {
+    let lower = line
+        .trim()
+        .trim_matches(|c: char| ",?!. \t".contains(c))
+        .to_lowercase();
+    for prefix in [
+        "talk to ",
+        "speak to ",
+        "speak with ",
+        "say to ",
+        "tell ",
+        "hey ",
+        "hi ",
+        "hello ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return true;
+            }
+            // Name / epithet only — no clause (`about`, question, please…).
+            let words = rest.split_whitespace().count();
+            if words <= 4
+                && !rest.contains(" about ")
+                && !rest.contains('?')
+                && !rest.contains(" please")
+                && !rest.contains(" that ")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn normalize_words(s: &str) -> String {
@@ -666,7 +760,6 @@ pub fn should_show_player_feed(raw: &str, parts: &PlayerLineParts) -> bool {
 }
 
 /// Format for the CLI feed: 🎬 physical beat, then 💬 speech.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_player_display(name: &str, parts: &PlayerLineParts) -> String {
     let icon = "🎭";
     let name = name.trim();
@@ -794,6 +887,32 @@ mod tests {
             speech_to_npc("Hey Sally? What's on the menu?", "Sally"),
             "What's on the menu?"
         );
+    }
+
+    #[test]
+    fn authored_speech_from_say_to_colon() {
+        let s = authored_player_speech("say to groll: please talk to me", "Groll").unwrap();
+        assert!(s.to_lowercase().contains("please talk to me"), "got {s}");
+    }
+
+    #[test]
+    fn bare_talk_to_has_no_authored_speech() {
+        assert!(authored_player_speech("talk to groll", "Groll").is_none());
+        assert!(authored_player_speech("Talk to Groll.", "Groll").is_none());
+        assert!(authored_player_speech("speak to sally", "Sally").is_none());
+        assert!(authored_player_speech("talk to the cloaked figure", "Groll").is_none());
+    }
+
+    #[test]
+    fn talk_about_topic_is_authored() {
+        let s = authored_player_speech("talk to groll about the door", "Groll").unwrap();
+        assert!(s.to_lowercase().contains("door"), "got {s}");
+    }
+
+    #[test]
+    fn quoted_speech_is_authored() {
+        let s = authored_player_speech(r#"say to sally: "nice apron""#, "Sally").unwrap();
+        assert!(s.to_lowercase().contains("nice apron"), "got {s}");
     }
 
     #[test]

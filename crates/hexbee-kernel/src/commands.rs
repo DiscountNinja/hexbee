@@ -33,6 +33,7 @@ pub enum KernelCommand {
     Goal,
     Metrics,
     Dict,
+    Debug,
     Unknown(String),
 }
 
@@ -63,6 +64,7 @@ impl KernelCommand {
             Some("goal") => Self::Goal,
             Some("metrics") | Some("stats") => Self::Metrics,
             Some("dict") => Self::Dict,
+            Some("debug") => Self::Debug,
             _ => Self::Unknown(input.to_string()),
         }
     }
@@ -84,6 +86,7 @@ Deterministic commands (exact words — always handled by the kernel):
   grants / locks capability table / pending lock requests
   metrics        counters
   dict           parser vocabulary (during play)
+  debug          toggle organ routing trace on the feed
   reset          wipe progress (or: restart / new game)
   undo           last-snapshot stub
   reprompt       resubmit last organ call
@@ -112,10 +115,11 @@ pub fn handle_kernel_command(
     match cmd {
         KernelCommand::Help => CommandResult::Message(operator_help_text()),
         KernelCommand::Options => CommandResult::Message(format!(
-            "⚙️ Options\n  Provider: {} @ {}\n  Model: {}\n  Current actor: {}\n  Scene: {}\n  Continue budget: {}\n  Parser: type `dict` during play for aliases the hex hears.\n  Runtime: alias add <word> <kind>.<id> (in play, existing ids only)",
+            "⚙️ Options\n  Provider: {} @ {}\n  Classify model: {}\n  Dialog model: {}\n  Current actor: {}\n  Scene: {}\n  Continue budget: {}\n  Table: in play type `table pve` or `table pvp` (antagonists fog every handoff)\n  Scenarios: shell `play rpg` → New / Continue / Load / Options\n  Parser: type `dict` during play for aliases the hex hears.\n  Runtime: alias add <word> <kind>.<id> (in play, existing ids only)",
             config.ollama_base_url,
             "openai-compatible",
             config.ollama_model,
+            config.ollama_dialog_model,
             campaign.state.current_actor,
             campaign.state.current_scene,
             campaign.state.continue_budget,
@@ -218,6 +222,7 @@ pub fn handle_kernel_command(
         KernelCommand::Dict => CommandResult::Message(
             "📚 No active hex lexicon. Type `dict` during play.".into(),
         ),
+        KernelCommand::Debug => CommandResult::NoOp,
         KernelCommand::Unknown(s) => CommandResult::Message(format!("Unknown command: {s}")),
     }
 }

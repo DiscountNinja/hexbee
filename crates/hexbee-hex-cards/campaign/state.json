@@ -5,12 +5,12 @@
   "rng_seed": null,
   "clock": 0,
   "runtime": {
-    "game": null,
+    "game": "draw_poker",
     "scores": {
-      "you": 100,
-      "ai1": 100,
-      "ai2": 100,
-      "ai3": 100
+      "ai1": 95,
+      "ai2": 95,
+      "ai3": 95,
+      "you": 95
     }
   }
 }

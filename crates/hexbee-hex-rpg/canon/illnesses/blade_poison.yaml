@@ -1,0 +1,7 @@
+id: blade_poison
+label: Blade poison
+deadly: true
+strength: 2
+progress_every: 6
+treat_every: 4
+natural_immunity_per_tick: 1

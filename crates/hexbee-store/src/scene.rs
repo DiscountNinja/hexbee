@@ -10,6 +10,9 @@ pub struct SceneDef {
     pub exits: Vec<String>,
     #[serde(default)]
     pub props: Vec<String>,
+    /// Quest NPC id who greets undirected hello (waiter / door greeter / person in charge).
+    #[serde(default)]
+    pub main: Option<String>,
     #[serde(default)]
     pub flags: serde_json::Value,
 }

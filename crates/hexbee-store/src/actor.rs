@@ -30,4 +30,21 @@ pub struct ActorSheet {
     pub likes: Vec<String>,
     #[serde(default)]
     pub taboos: Vec<String>,
+    /// Finite EXP this reference can grant (deterministic progression).
+    #[serde(default)]
+    pub progress: Option<ActorProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActorProgress {
+    #[serde(default)]
+    pub exp_pool: u32,
+    #[serde(default = "default_exp_per_beat")]
+    pub exp_per_beat: u32,
+    #[serde(default)]
+    pub max_grants: u32,
+}
+
+fn default_exp_per_beat() -> u32 {
+    2
 }

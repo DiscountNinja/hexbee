@@ -74,21 +74,36 @@ impl WorldDoc {
                 return doc;
             }
         }
+        let mut soft_flags: Vec<SoftFlag> = parse_section_bullets(raw, "Soft flags")
+            .into_iter()
+            .filter_map(|line| parse_soft_line(&line))
+            .collect();
+        if soft_flags.is_empty() {
+            soft_flags = seed_soft_from_place_prose(raw);
+        }
+        let title = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("# ").map(str::trim))
+            .unwrap_or("")
+            .to_string();
+        let hard = parse_section_bullets(raw, "Hard facts");
+        let hard_flags = if hard.is_empty() {
+            parse_section_bullets(raw, "Hard flags")
+        } else {
+            hard
+        };
         Self {
-            title: String::new(),
+            title,
             blurb: String::new(),
             tone: String::new(),
-            hard_flags: parse_section_bullets(raw, "Hard flags"),
-            soft_flags: parse_section_bullets(raw, "Soft flags")
-                .into_iter()
-                .filter_map(|line| parse_soft_line(&line))
-                .collect(),
+            hard_flags,
+            soft_flags,
             dirty: false,
         }
     }
 
     pub fn bundled() -> Self {
-        Self::parse(include_str!("../campaign/world.yaml"))
+        Self::parse(include_str!("../canon/world.md"))
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -431,6 +446,99 @@ fn parse_section_bullets(md: &str, section: &str) -> Vec<String> {
 }
 
 /// `main_hall: sleeping kitty by the hearth`
+/// Seed undiscovered soft notes from `## Places` / `###` room prose only.
+fn seed_soft_from_place_prose(raw: &str) -> Vec<SoftFlag> {
+    let mut out = Vec::new();
+    let places = place_section_bodies(raw);
+    for (loc, body) in places {
+        let lower = body.to_lowercase();
+        match loc {
+            Location::MainHall => {
+                if lower.contains("sleeping kitty") || lower.contains("kitty by the fireplace") {
+                    out.push(SoftFlag {
+                        id: "main_hall_kitty".into(),
+                        location: Location::MainHall,
+                        text: "There's a sleeping kitty by the fireplace".into(),
+                        kind: Some(SoftKind::Animal),
+                        name: Some("kitty".into()),
+                        voice: None,
+                        stake: None,
+                    });
+                }
+                if lower.contains("hum") {
+                    out.push(SoftFlag {
+                        id: "main_hall_sally_hum".into(),
+                        location: Location::MainHall,
+                        text: "Sally will hum while working".into(),
+                        kind: Some(SoftKind::Person),
+                        name: Some("Sally".into()),
+                        voice: None,
+                        stake: None,
+                    });
+                }
+            }
+            Location::Kitchen => {
+                if lower.contains("cook") || lower.contains("goblin") {
+                    out.push(SoftFlag {
+                        id: "kitchen_cook".into(),
+                        location: Location::Kitchen,
+                        text: "Kitchen cook is a female goblin".into(),
+                        kind: Some(SoftKind::Person),
+                        name: Some("cook".into()),
+                        voice: None,
+                        stake: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn place_section_bodies(raw: &str) -> Vec<(Location, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<(Location, String)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            if let Some((loc, body)) = current.take() {
+                out.push((loc, body));
+            }
+            let heading = rest.to_lowercase();
+            let loc = if heading.contains("main hall") || heading == "hall" {
+                Some(Location::MainHall)
+            } else if heading.contains("kitchen") {
+                Some(Location::Kitchen)
+            } else if heading.contains("outside") || heading.contains("street") {
+                Some(Location::Outside)
+            } else if heading.contains("upstair") || heading.contains("bedroom") {
+                Some(Location::Upstairs)
+            } else if heading.contains("storage") {
+                Some(Location::StorageRoom)
+            } else {
+                None
+            };
+            current = loc.map(|l| (l, String::new()));
+            continue;
+        }
+        if trimmed.starts_with("## ") && !trimmed.to_lowercase().contains("places") {
+            if let Some((loc, body)) = current.take() {
+                out.push((loc, body));
+            }
+            continue;
+        }
+        if let Some((_, body)) = current.as_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some((loc, body)) = current {
+        out.push((loc, body));
+    }
+    out
+}
+
 fn parse_soft_line(line: &str) -> Option<SoftFlag> {
     let (loc_str, text) = line.split_once(':')?;
     let location = Location::parse(loc_str.trim())?;
@@ -655,11 +763,11 @@ mod tests {
     }
 
     #[test]
-    fn yaml_world_keeps_plain_notes_and_headers() {
+    fn bundled_canon_seeds_soft_notes() {
         let doc = WorldDoc::bundled();
         assert_eq!(doc.title, "The Crooked Lantern");
         assert_eq!(doc.soft_flags.len(), 3);
-        assert!(doc.soft_flags.iter().all(|f| f.kind.is_none()));
+        assert!(doc.soft_flags.iter().any(|f| f.text.contains("kitty")));
         assert!(doc.hard_flags.len() >= 4);
     }
 

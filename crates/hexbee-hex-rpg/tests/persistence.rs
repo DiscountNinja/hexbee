@@ -1,6 +1,6 @@
 //! Integration tests for persistence and capability gate.
 
-use hexbee_hex_rpg::{bundled_campaign_dir, sync_world_to_campaign, /* Location, */ TavernHex};
+use hexbee_hex_rpg::{bundled_workspace_dir, sync_world_to_campaign, /* Location, */ TavernHex};
 use hexbee_kernel::{classify_line, CapabilityGate, /* GateDecision, */ IntentKind};
 use hexbee_store::{Campaign, HexConfig, StorePatch};
 
@@ -11,7 +11,7 @@ fn kill_reload_preserves_state() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // Copy bundled campaign to temp dir.
-    copy_dir_all(&bundled_campaign_dir(), &dir).unwrap();
+    copy_dir_all(&bundled_workspace_dir(), &dir).unwrap();
 
     let mut campaign = Campaign::load(&dir).unwrap();
     let mut hex = TavernHex::new(&campaign);
@@ -34,7 +34,7 @@ fn kill_reload_preserves_state() {
 
 #[test]
 fn hot_seat_actor_in_transcript() {
-    let mut campaign = Campaign::load(bundled_campaign_dir()).unwrap();
+    let mut campaign = Campaign::load(bundled_workspace_dir()).unwrap();
     campaign.state.current_actor = "sally".into();
     campaign.append_transcript(hexbee_store::TranscriptBeat {
         actor_id: "sally".into(),
