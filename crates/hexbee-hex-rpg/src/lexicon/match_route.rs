@@ -70,8 +70,12 @@ impl Lexicon {
         }
 
         let topic = topics.first().map(|(id, e)| (id.clone(), e.clone()));
-        let social_verb = verbs.iter().find(|v| v.verb_class == Some(VerbClass::Social));
-        let flavor_verb = verbs.iter().find(|v| v.verb_class == Some(VerbClass::Flavor));
+        let social_verb = verbs
+            .iter()
+            .find(|v| v.verb_class == Some(VerbClass::Social));
+        let flavor_verb = verbs
+            .iter()
+            .find(|v| v.verb_class == Some(VerbClass::Flavor));
 
         if let (Some((topic_id, topic_entry)), Some(verb)) = (&topic, social_verb) {
             if topic_entry.kind == LexiconKind::Secret {
@@ -159,11 +163,7 @@ impl Lexicon {
                 continue;
             }
             if kind == LexiconKind::Secret
-                && !self.secret_exists_for_holder(
-                    &hit.entry.id,
-                    hit.entry.holder.as_deref(),
-                    ctx,
-                )
+                && !self.secret_exists_for_holder(&hit.entry.id, hit.entry.holder.as_deref(), ctx)
             {
                 continue;
             }
@@ -249,14 +249,12 @@ fn topic_targets(topic_id: &str, kind: LexiconKind) -> Vec<String> {
                 vec![]
             }
         }
-        LexiconKind::Secret => {
-            topic_id
-                .strip_prefix("secret.")
-                .map(secret_holder_from_id)
-                .filter(|h| !h.is_empty())
-                .map(|h| vec![h.into()])
-                .unwrap_or_default()
-        }
+        LexiconKind::Secret => topic_id
+            .strip_prefix("secret.")
+            .map(secret_holder_from_id)
+            .filter(|h| !h.is_empty())
+            .map(|h| vec![h.into()])
+            .unwrap_or_default(),
         _ => vec![],
     }
 }

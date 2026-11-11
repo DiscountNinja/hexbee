@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use hexbee_provider::{complete_with_retry, DEFAULT_JSON_ATTEMPTS};
 use hexbee_provider::LlmClient;
+use hexbee_provider::{complete_with_retry, DEFAULT_JSON_ATTEMPTS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompetencyScore {
@@ -31,29 +31,11 @@ pub fn heuristic_competency(player_text: &str, action_label: &str) -> Competency
     }
 
     let witty_markers = [
-        "because",
-        "remember",
-        "you said",
-        "gold",
-        "password",
-        "cloak",
-        "tips",
-        "warlord",
-        "amulet",
-        "goblin",
-        "flirt",
-        "charm",
-        "respect",
-        "honor",
-        "sword",
-        "knife",
-        "storage",
+        "because", "remember", "you said", "gold", "password", "cloak", "tips", "warlord",
+        "amulet", "goblin", "flirt", "charm", "respect", "honor", "sword", "knife", "storage",
         "aura",
     ];
-    let hits = witty_markers
-        .iter()
-        .filter(|m| lower.contains(*m))
-        .count();
+    let hits = witty_markers.iter().filter(|m| lower.contains(*m)).count();
     score = score.saturating_add(hits.min(2) as u8);
 
     if lower.contains('?') || lower.contains('!') {
@@ -78,9 +60,7 @@ pub fn heuristic_competency(player_text: &str, action_label: &str) -> Competency
     debug!(%action_label, competency, words, hits, "heuristic competency");
     CompetencyScore {
         competency,
-        reason: format!(
-            "heuristic for '{action_label}': {words} words, leverage_hits={hits}"
-        ),
+        reason: format!("heuristic for '{action_label}': {words} words, leverage_hits={hits}"),
     }
 }
 
@@ -120,11 +100,16 @@ pub async fn score_competency(
 Return ONLY JSON: {"competency":0-5,"reason":"one short line"}
 Rubric: 0-1 generic/off-target; 2-3 clear intent fitting the NPC; 4-5 witty, specific, uses known leverage.
 Never decide success or failure. Never invent game state."#;
-    let user = format!(
-        "Action: {action_label}\nNPC: {npc_card_summary}\nPlayer said: {player_text}"
-    );
-    if let Some(score) =
-        complete_with_retry(llm, system, &user, DEFAULT_JSON_ATTEMPTS, parse_competency_json).await
+    let user =
+        format!("Action: {action_label}\nNPC: {npc_card_summary}\nPlayer said: {player_text}");
+    if let Some(score) = complete_with_retry(
+        llm,
+        system,
+        &user,
+        DEFAULT_JSON_ATTEMPTS,
+        parse_competency_json,
+    )
+    .await
     {
         info!(competency = score.competency, reason = %score.reason, "competency from llm");
         score
@@ -157,7 +142,8 @@ mod tests {
     #[tokio::test]
     async fn fake_llm_json() {
         let llm = FakeLlm::new([r#"{"competency":4,"reason":"clever leverage"}"#]);
-        let s = score_competency(&llm, "long witty line about the cloak", "persuade", "Groll").await;
+        let s =
+            score_competency(&llm, "long witty line about the cloak", "persuade", "Groll").await;
         assert_eq!(s.competency, 4);
     }
 }

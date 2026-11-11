@@ -69,14 +69,8 @@ impl MoraleBoard {
         if ids.is_empty() {
             return;
         }
-        let scores: Vec<i32> = ids
-            .iter()
-            .map(|id| self.get_mut(id).score)
-            .collect();
-        let fleeing_n = ids
-            .iter()
-            .filter(|id| self.get_mut(id).fleeing)
-            .count();
+        let scores: Vec<i32> = ids.iter().map(|id| self.get_mut(id).score).collect();
+        let fleeing_n = ids.iter().filter(|id| self.get_mut(id).fleeing).count();
         let mean = scores.iter().sum::<i32>() / scores.len() as i32;
         let herd_flee = fleeing_n * 2 >= ids.len(); // majority or tie → flee with the pack
         for id in ids {

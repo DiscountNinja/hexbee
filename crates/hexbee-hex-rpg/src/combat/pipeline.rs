@@ -177,7 +177,9 @@ pub fn resolve_swing<R: Rng>(
     let mut dmg = roll_die(profile.die, rng);
     dmg += margin / 3;
     // Size advantage bigger → smaller (unless high proficiency bypass).
-    let size_delta = attacker.effective_size().advantage_over(defender.effective_size());
+    let size_delta = attacker
+        .effective_size()
+        .advantage_over(defender.effective_size());
     if size_delta > 0 && attacker.proficiency < ProficiencyRank::Expert {
         dmg += size_delta;
     }
@@ -196,13 +198,7 @@ pub fn resolve_swing<R: Rng>(
     }
 
     let wound_id = format!("w_{}_{}", defender.injuries.injuries.len() + 1, part.id);
-    let mut wound = make_wound(
-        &wound_id,
-        &part.id,
-        mechanism,
-        severity,
-        part.carrying,
-    );
+    let mut wound = make_wound(&wound_id, &part.id, mechanism, severity, part.carrying);
     if part.grip {
         wound.flags.push("grip_impaired".into());
     }
@@ -267,14 +263,7 @@ pub fn resolve_attacker_turn<R: Rng>(
     let dual = attacker.off_hand.is_some();
     let penalty = dual && !attacker.dual_wield_proficient;
     resolve_swing(
-        attacker,
-        defender,
-        distance,
-        None,
-        penalty,
-        silent,
-        log,
-        rng,
+        attacker, defender, distance, None, penalty, silent, log, rng,
     );
     if dual && defender.is_alive() && attacker.is_alive() {
         let mut off = attacker.clone();
@@ -388,7 +377,13 @@ mod tests {
                 &mut rng,
             );
         }
-        assert!(!def.injuries.is_healthy() || log.events.iter().any(|e| matches!(e, CombatEvent::Attack { hit: true, .. })));
+        assert!(
+            !def.injuries.is_healthy()
+                || log
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, CombatEvent::Attack { hit: true, .. }))
+        );
     }
 
     #[test]
@@ -415,7 +410,10 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, CombatEvent::Attack { .. }))
             .count();
-        assert!(swings >= 2, "dual wield should attempt two attacks, got {swings}");
+        assert!(
+            swings >= 2,
+            "dual wield should attempt two attacks, got {swings}"
+        );
     }
 
     #[test]

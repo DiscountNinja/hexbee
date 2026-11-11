@@ -23,10 +23,10 @@ impl Validator {
         }
     }
 
-    /// Validate Purpose organ mode strings (talk|act|query|ambiguous).
+    /// Validate Purpose organ mode strings (act|talk|query|observe|ambiguous).
     pub fn validate_purpose_mode(s: &str) -> Result<(), String> {
         match s.trim().to_lowercase().as_str() {
-            "talk" | "act" | "query" | "ambiguous" => Ok(()),
+            "talk" | "act" | "query" | "observe" | "ambiguous" => Ok(()),
             other => Err(format!("unknown purpose mode: {other}")),
         }
     }

@@ -6,8 +6,8 @@ use tracing::{info, warn};
 
 use hexbee_core::metrics;
 
-use hexbee_provider::{complete_json_with_retry, DEFAULT_JSON_ATTEMPTS};
 use hexbee_provider::LlmClient;
+use hexbee_provider::{complete_json_with_retry, DEFAULT_JSON_ATTEMPTS};
 
 use crate::rules::wants_sneak_past;
 
@@ -188,8 +188,18 @@ pub fn heuristic_interpret_plan(player_text: &str, location: &str) -> ActionPlan
             || lower.contains("seduce")
             || lower.contains("sweet"))
     {
-        steps.push(tag("tip_sally", Some("sally"), None, "heuristic: tip then charm"));
-        steps.push(tag("charm_sally", Some("sally"), None, "heuristic: tip then charm"));
+        steps.push(tag(
+            "tip_sally",
+            Some("sally"),
+            None,
+            "heuristic: tip then charm",
+        ));
+        steps.push(tag(
+            "charm_sally",
+            Some("sally"),
+            None,
+            "heuristic: tip then charm",
+        ));
         return guard_plan(ActionPlan {
             steps,
             summary: Some("tip then charm Sally".into()),
@@ -300,10 +310,7 @@ pub fn heuristic_interpret_action(player_text: &str, location: &str) -> ActionTa
             Some("dremis")
         } else if lower.contains("groll") {
             Some("groll")
-        } else if lower.contains("dewr")
-            || lower.contains("goblin")
-            || loc.contains("outside")
-        {
+        } else if lower.contains("dewr") || lower.contains("goblin") || loc.contains("outside") {
             Some("dewr")
         } else {
             None
@@ -331,7 +338,12 @@ pub fn heuristic_interpret_action(player_text: &str, location: &str) -> ActionTa
         || (lower.contains("door tax")
             && (has_word(&lower, "no") || lower.contains("real") || has_word(&lower, "lie")))
     {
-        return tag("call_out_scam", Some("dewr"), None, "heuristic: refuse scam");
+        return tag(
+            "call_out_scam",
+            Some("dewr"),
+            None,
+            "heuristic: refuse scam",
+        );
     }
 
     if loc.contains("outside")
@@ -398,12 +410,15 @@ pub fn heuristic_interpret_action(player_text: &str, location: &str) -> ActionTa
         || (loc.contains("outside")
             && (lower.contains("back down") || lower.contains("get out of my way")))
     {
-        return tag("challenge_dewr", Some("dewr"), None, "heuristic: step aside");
+        return tag(
+            "challenge_dewr",
+            Some("dewr"),
+            None,
+            "heuristic: step aside",
+        );
     }
 
-    if has_word(&lower, "challenge")
-        || lower.contains("back down")
-        || lower.contains("stand up to")
+    if has_word(&lower, "challenge") || lower.contains("back down") || lower.contains("stand up to")
     {
         return tag("challenge_dewr", Some("dewr"), None, "heuristic: challenge");
     }
@@ -527,8 +542,13 @@ pub fn wants_leave_command(text: &str) -> bool {
     if wants_enter_attempt(lower) {
         return false;
     }
-    let trimmed = lower.trim().trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
-    if matches!(trimmed, "leave" | "exit" | "quit scene" | "i'm done" | "im done") {
+    let trimmed = lower
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+    if matches!(
+        trimmed,
+        "leave" | "exit" | "quit scene" | "i'm done" | "im done"
+    ) {
         return true;
     }
     if lower.contains("walk away")
@@ -716,10 +736,7 @@ fn plan_from_intent(intent: SpeechIntent, player_text: &str, location: &str) -> 
 
     // Soft "talk" must not win when the turn is a forced social check/threat.
     if matches!(intent, SpeechIntent::Threaten | SpeechIntent::Refuse)
-        && plan
-            .steps
-            .first()
-            .is_some_and(|s| s.action == "talk")
+        && plan.steps.first().is_some_and(|s| s.action == "talk")
     {
         plan.steps.clear();
     }
@@ -755,12 +772,7 @@ fn normalize_alias(player_text: &str) -> String {
         .to_lowercase()
 }
 
-fn tag(
-    action: &str,
-    npc: Option<&str>,
-    location: Option<&str>,
-    reason: &str,
-) -> ActionTag {
+fn tag(action: &str, npc: Option<&str>, location: Option<&str>, reason: &str) -> ActionTag {
     ActionTag {
         action: action.into(),
         npc: npc.map(str::to_string),
@@ -938,14 +950,11 @@ Return ONLY JSON: {{\"reason\":\"short why\",\"kind\":\"chat|check|action\",\"ac
     );
 
     let catalog_owned: Vec<String> = catalog.iter().map(|s| (*s).to_string()).collect();
-    if let Some((kind, plan)) = complete_json_with_retry(
-        llm,
-        &system,
-        &user,
-        DEFAULT_JSON_ATTEMPTS,
-        |text| accept_reasoned_plan(text, location, &catalog_owned),
-    )
-    .await
+    if let Some((kind, plan)) =
+        complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
+            accept_reasoned_plan(text, location, &catalog_owned)
+        })
+        .await
     {
         info!(
             kind = kind.as_str(),
@@ -1016,7 +1025,12 @@ fn accept_reasoned_plan(
             confidence: raw.confidence,
             reason: raw.reason.clone(),
         }
-    } else if let Some(t) = raw.plan.into_iter().next().or_else(|| raw.steps.into_iter().next()) {
+    } else if let Some(t) = raw
+        .plan
+        .into_iter()
+        .next()
+        .or_else(|| raw.steps.into_iter().next())
+    {
         let mut t = t;
         if t.reason.is_none() {
             t.reason = raw.reason.clone();
@@ -1188,10 +1202,8 @@ mod tests {
 
     #[test]
     fn tip_then_charm_plan() {
-        let p = heuristic_interpret_plan(
-            "I tip Sally some gold then try to charm her",
-            "main hall",
-        );
+        let p =
+            heuristic_interpret_plan("I tip Sally some gold then try to charm her", "main hall");
         assert_eq!(p.steps.len(), 2);
         assert_eq!(p.steps[0].action, "tip_sally");
         assert_eq!(p.steps[1].action, "charm_sally");
@@ -1237,10 +1249,7 @@ mod tests {
 
     #[test]
     fn classify_threat_intent() {
-        let i = classify_speech_intent(
-            "I draw my knife to intimidate the goblin",
-            "outside",
-        );
+        let i = classify_speech_intent("I draw my knife to intimidate the goblin", "outside");
         assert_eq!(i, SpeechIntent::Threaten);
     }
 
@@ -1280,12 +1289,10 @@ mod tests {
             &catalog,
         )
         .is_none());
-        assert!(accept_reasoned_plan(
-            r#"{"kind":"check","action":"check"}"#,
-            "outside",
-            &catalog,
-        )
-        .is_none());
+        assert!(
+            accept_reasoned_plan(r#"{"kind":"check","action":"check"}"#, "outside", &catalog,)
+                .is_none()
+        );
         // Junk kind is fine if the action id is real.
         let (kind, plan) = accept_reasoned_plan(
             r#"{"kind":"action|check","action":"challenge_dewr","npc":"dewr"}"#,

@@ -5,10 +5,7 @@ use crate::organs::format_narrator_line;
 use crate::state::{Location, NpcId};
 
 /// Template Narrator lines for presence deltas that touch `viewer_room`.
-pub fn narrate_presence_deltas(
-    viewer_room: Location,
-    deltas: &[PresenceDelta],
-) -> Vec<String> {
+pub fn narrate_presence_deltas(viewer_room: Location, deltas: &[PresenceDelta]) -> Vec<String> {
     let mut lines = Vec::new();
     for d in deltas {
         if d.to == viewer_room && d.from != viewer_room {
@@ -24,13 +21,19 @@ fn enter_line(npc: NpcId, to: Location) -> String {
     match npc {
         NpcId::Sally => match to {
             Location::MainHall => "Sally slips back into the hall with a tray.".into(),
-            Location::Kitchen => "Sally pushes into the kitchen, apron already dusty with flour.".into(),
+            Location::Kitchen => {
+                "Sally pushes into the kitchen, apron already dusty with flour.".into()
+            }
             _ => format!("Sally steps into the {}.", to.display_name()),
         },
         NpcId::Dewr => format!("Dewr slouches into the {}.", to.display_name()),
         NpcId::Groll => format!("The cloaked figure drifts into the {}.", to.display_name()),
         NpcId::Dremis => format!("A heavy presence fills the {}.", to.display_name()),
-        other => format!("{} arrives in the {}.", other.display_name(), to.display_name()),
+        other => format!(
+            "{} arrives in the {}.",
+            other.display_name(),
+            to.display_name()
+        ),
     }
 }
 
@@ -39,7 +42,10 @@ fn leave_line(npc: NpcId, toward: Location) -> String {
         NpcId::Sally => format!("Sally heads toward the {}.", toward.display_name()),
         NpcId::Dewr => format!("Dewr pads off toward the {}.", toward.display_name()),
         NpcId::Groll => format!("The cloak slips away toward the {}.", toward.display_name()),
-        NpcId::Dremis => format!("The weight in the room eases as he withdraws toward the {}.", toward.display_name()),
+        NpcId::Dremis => format!(
+            "The weight in the room eases as he withdraws toward the {}.",
+            toward.display_name()
+        ),
         other => format!(
             "{} leaves toward the {}.",
             other.display_name(),
@@ -87,6 +93,8 @@ mod tests {
         let lines = narrate_presence_deltas(Location::MainHall, &deltas);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("Sally") || lines[0].contains("tray"));
-        assert!(lines[1].contains("cloak") || lines[1].contains("Groll") || lines[1].contains("slips"));
+        assert!(
+            lines[1].contains("cloak") || lines[1].contains("Groll") || lines[1].contains("slips")
+        );
     }
 }

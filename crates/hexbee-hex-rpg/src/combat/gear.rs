@@ -385,7 +385,9 @@ fn one_i32() -> i32 {
 
 impl GearDef {
     /// Destruction attack fields from school_stats (or legacy top-level).
-    pub fn destruction_stats(&self) -> Option<(String, String, u8, ProjectileKind, bool, String, u8)> {
+    pub fn destruction_stats(
+        &self,
+    ) -> Option<(String, String, u8, ProjectileKind, bool, String, u8)> {
         match &self.school_stats {
             SchoolStats::Destruction {
                 damage_type,
@@ -432,9 +434,7 @@ impl GearDef {
 
     pub fn die_faces(&self) -> u8 {
         let s = match &self.school_stats {
-            SchoolStats::Destruction { dice, .. } | SchoolStats::Ward { dice, .. } => {
-                dice.as_str()
-            }
+            SchoolStats::Destruction { dice, .. } | SchoolStats::Ward { dice, .. } => dice.as_str(),
             _ => {
                 if self.dice.is_empty() {
                     "d8"
@@ -489,11 +489,7 @@ impl GearDef {
 
     pub fn allowed_bands(&self) -> Vec<DistanceBand> {
         if self.range_bands.is_empty() {
-            return vec![
-                DistanceBand::Near,
-                DistanceBand::Mid,
-                DistanceBand::Far,
-            ];
+            return vec![DistanceBand::Near, DistanceBand::Mid, DistanceBand::Far];
         }
         self.range_bands
             .iter()
@@ -616,7 +612,8 @@ impl GearCatalog {
                 best = Some(g);
                 break;
             }
-            if g.id.contains("firebolt") && (lower.contains("firebolt") || lower.contains("fire bolt"))
+            if g.id.contains("firebolt")
+                && (lower.contains("firebolt") || lower.contains("fire bolt"))
             {
                 best = Some(g);
                 break;
@@ -653,7 +650,8 @@ impl GearCatalog {
                 best = Some(g);
                 break;
             }
-            if g.id.contains("false_wall") && (lower.contains("false wall") || lower.contains("fake wall"))
+            if g.id.contains("false_wall")
+                && (lower.contains("false wall") || lower.contains("fake wall"))
             {
                 best = Some(g);
                 break;
@@ -867,7 +865,9 @@ pub fn builtin_gear() -> Vec<GearDef> {
             range_bands: vec!["here".into(), "near".into()],
             school: SpellSchool::Illusion,
             skill: SkillKey::School(SpellSchool::Illusion),
-            combat_description: Some("A brick wall shimmers — pass through and it is nothing.".into()),
+            combat_description: Some(
+                "A brick wall shimmers — pass through and it is nothing.".into(),
+            ),
             recharge: RechargeDef::default(),
             spend: SpendKind::Charge,
             magazine_size: None,
@@ -897,7 +897,9 @@ pub fn builtin_gear() -> Vec<GearDef> {
             range_bands: vec!["here".into(), "near".into()],
             school: SpellSchool::Conjuration,
             skill: SkillKey::School(SpellSchool::Conjuration),
-            combat_description: Some("Solid mass fills the doorway — temporary, often clear.".into()),
+            combat_description: Some(
+                "Solid mass fills the doorway — temporary, often clear.".into(),
+            ),
             recharge: RechargeDef::default(),
             spend: SpendKind::Charge,
             magazine_size: None,
@@ -955,7 +957,10 @@ mod tests {
     #[test]
     fn firebolt_in_builtins() {
         let cat = GearCatalog {
-            by_id: builtin_gear().into_iter().map(|g| (g.id.clone(), g)).collect(),
+            by_id: builtin_gear()
+                .into_iter()
+                .map(|g| (g.id.clone(), g))
+                .collect(),
         };
         let g = cat.get("scroll_firebolt").unwrap();
         assert_eq!(g.bolts(), 3);
@@ -965,7 +970,9 @@ mod tests {
             g.skill,
             SkillKey::School(SpellSchool::Destruction)
         ));
-        assert!(cat.match_from_text("I cast firebolt from the scroll").is_some());
+        assert!(cat
+            .match_from_text("I cast firebolt from the scroll")
+            .is_some());
     }
 
     #[test]

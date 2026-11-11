@@ -2,53 +2,52 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tracing::info;
 
+use crate::organs::{
+    authored_player_speech, bind_named_subject, build_scene_candidates,
+    finalize_npc_line_with_prior, format_narrator_line, format_npc_display, format_player_display,
+    generate_action_narration, generate_ambient_cast, generate_npc_line, generate_player_line,
+    generate_scene_narration, generate_scene_transition, heuristic_interpret_plan, interests_at,
+    parse_staged_line, propose_soft_detail, purpose_classify, purpose_heuristic, scene_bind,
+    split_player_line, template_player_line, template_scene_transition, wants_leave_command,
+    ActionNarrationRequest, ActionPlan, ActionTag, DialogueRequest, PlayerLineParts,
+    PlayerSpeechRequest, PurposeResult, SceneAction, SceneBindResult, SceneKind, SceneRequest,
+    SceneTransitionRequest,
+};
 use hexbee_core::metrics;
 use hexbee_provider::LlmClient;
-use crate::organs::{
-    authored_player_speech, bind_named_subject, build_scene_candidates, format_narrator_line,
-    format_npc_display, format_player_display, generate_action_narration, generate_ambient_cast,
-    generate_npc_line, generate_player_line, generate_scene_narration, generate_scene_transition,
-    heuristic_interpret_plan, interests_at, parse_staged_line, propose_soft_detail, purpose_classify,
-    purpose_heuristic, scene_bind, split_player_line, finalize_npc_line_with_prior,
-    template_player_line, template_scene_transition, wants_leave_command, ActionNarrationRequest,
-    ActionPlan, ActionTag, DialogueRequest, PlayerLineParts, PlayerSpeechRequest, PurposeResult,
-    SceneAction, SceneBindResult, SceneKind, SceneRequest, SceneTransitionRequest,
-};
 
-use crate::cards::{card_for, load_builtin_cards, CharacterCard};
-use crate::checks::{dc_for, resolve_d20_check, CheckKind};
-use crate::combat::{
-    apply_redress, cast_combat_from_draft, classify_cast, resolve_alteration, resolve_attack,
-    resolve_conjuration, resolve_healing, resolve_illusion, resolve_ward, tick_hazards,
-    tick_school_effects, Combatant, GearCatalog, ProficiencyRank, SpellSchool,
-};
-use crate::progress::{
-    bundled_characters_dir, try_grant, GrantRequest, PlayerCareer, ProgressPool, ProgressVerb,
-};
-use crate::skills::Ability;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use crate::moves::{apply_generic_outcome, pick_generic_outcome};
-use crate::parse::PlayerAction;
 use crate::bind::{
     act_unbound_line, detect_missing_entity, is_entity_directed_action, is_player_self_query,
     look_scene_line, look_scene_line_at, missing_entity_line, observe_depth, obvious_interactables,
     room_presence_answer, room_scene_answer, survey_location,
 };
-use crate::clarify::{
-    self, ClarifyNeed, ClarifyPrompt, ClarifyResolution, PendingClarify,
+use crate::cards::{card_for, load_builtin_cards, CharacterCard};
+use crate::checks::{dc_for, resolve_d20_check, CheckKind};
+use crate::clarify::{self, ClarifyNeed, ClarifyPrompt, ClarifyResolution, PendingClarify};
+use crate::combat::{
+    apply_redress, cast_combat_from_draft, classify_cast, resolve_alteration, resolve_attack,
+    resolve_conjuration, resolve_healing, resolve_illusion, resolve_ward, tick_hazards,
+    tick_school_effects, Combatant, GearCatalog, ProficiencyRank, SpellSchool,
 };
 use crate::lexicon::{Lexicon, LexiconRoute, RouteContext};
+use crate::moves::{apply_generic_outcome, pick_generic_outcome};
+use crate::parse::PlayerAction;
+use crate::progress::{
+    bundled_characters_dir, try_grant, GrantRequest, PlayerCareer, ProgressPool, ProgressVerb,
+};
+use crate::rules::{match_rules_normalized, wants_sneak_past, TurnMode};
 use crate::scene::{SceneCoordinator, TalkFocus};
 use crate::secrets::{BindBlock, SecretsCatalog, TalkBind};
+use crate::skills::Ability;
 use crate::skills::Skill;
 use crate::state::{Location, NpcId, WorldState};
+use crate::weapons::Weapon;
 use crate::world_doc::{
     is_room_survey_line, is_soft_search_line, SoftKind, SoftProposal, WorldDoc,
 };
-use crate::rules::{match_rules_normalized, wants_sneak_past, TurnMode};
-use crate::weapons::Weapon;
 use crate::worlds::{apply_check_success, note_authored_check_fail};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 fn quest_label(name: &str) -> bool {
     matches!(
@@ -59,13 +58,15 @@ fn quest_label(name: &str) -> bool {
 
 fn mentions_creature(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["dog", "cat", "kitty", "kitten", "hound", "rat", "bird", "horse", "mule", "animal", "pet"]
-        .iter()
-        .any(|word| {
-            lower
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|token| token == *word)
-        })
+    [
+        "dog", "cat", "kitty", "kitten", "hound", "rat", "bird", "horse", "mule", "animal", "pet",
+    ]
+    .iter()
+    .any(|word| {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|token| token == *word)
+    })
 }
 
 fn line_invites_soft_detail(input: &str) -> bool {
@@ -171,8 +172,7 @@ impl TavernGame {
         };
         game.sync_player_from_career();
         game.world.ensure_presence();
-        game.world
-            .set_acting_seat_scene("pc", game.world.location);
+        game.world.set_acting_seat_scene("pc", game.world.location);
         game
     }
 
@@ -267,7 +267,10 @@ impl TavernGame {
     }
 
     #[allow(dead_code)]
-    pub fn load_progress_pools_from_actors(&mut self, actors: &HashMap<String, hexbee_store::ActorSheet>) {
+    pub fn load_progress_pools_from_actors(
+        &mut self,
+        actors: &HashMap<String, hexbee_store::ActorSheet>,
+    ) {
         for (id, actor) in actors {
             if let Some(p) = &actor.progress {
                 self.progress_pools.insert(
@@ -291,11 +294,7 @@ impl TavernGame {
     }
 
     async fn ensure_soft_scene(&mut self, llm: Option<&dyn LlmClient>) {
-        let prose = format!(
-            "{}\n{}",
-            self.world_doc.title,
-            self.goal_line()
-        );
+        let prose = format!("{}\n{}", self.world_doc.title, self.goal_line());
         // Prefer full canon body when set via set_world_doc.
         let body = if !self.world_doc.blurb.is_empty() || !self.world_doc.hard_flags.is_empty() {
             let mut parts = vec![self.world_doc.title.clone(), self.world_doc.blurb.clone()];
@@ -313,13 +312,8 @@ impl TavernGame {
             // Always merge bundled canon place prose so seeds work after YAML wipe.
             format!("{body}\n{}", include_str!("../canon/world.md"))
         };
-        let _ = crate::soft_play::ensure_scene(
-            &mut self.soft,
-            self.world.location,
-            &canon,
-            llm,
-        )
-        .await;
+        let _ =
+            crate::soft_play::ensure_scene(&mut self.soft, self.world.location, &canon, llm).await;
     }
 
     /// Pet / soothe a soft creature interest — writes entity + disposition.
@@ -342,15 +336,14 @@ impl TavernGame {
             &sid,
             &interest,
             &["noticed", "purring"],
-            &[("attitude_band", serde_yaml::Value::String("friendly".into()))],
+            &[(
+                "attitude_band",
+                serde_yaml::Value::String("friendly".into()),
+            )],
         );
-        self.soft.dispositions.apply_delta(
-            &interest.id,
-            "pc",
-            2,
-            "petted",
-            &["pc".into()],
-        );
+        self.soft
+            .dispositions
+            .apply_delta(&interest.id, "pc", 2, "petted", &["pc".into()]);
         self.soft.mark_dirty();
         let score = self.soft.dispositions.score_toward(&interest.id, "pc");
         let followed = crate::soft_play::maybe_grant_follow(&mut self.soft, &interest.id, "pc");
@@ -574,15 +567,15 @@ impl TavernGame {
                     if success {
                         let npc = flag.name.clone().unwrap_or_else(|| flag.id.clone());
                         if let Some(delta) = stake.attitude {
-                            self.world.situation.apply(crate::worlds::SituationKnob::Attitude {
-                                npc: npc.clone(),
-                                delta,
-                            });
+                            self.world
+                                .situation
+                                .apply(crate::worlds::SituationKnob::Attitude {
+                                    npc: npc.clone(),
+                                    delta,
+                                });
                             if let Some(id) = NpcId::parse(&npc) {
-                                let _ = crate::activity::maybe_grant_quest_follow(
-                                    &mut self.world,
-                                    id,
-                                );
+                                let _ =
+                                    crate::activity::maybe_grant_quest_follow(&mut self.world, id);
                             }
                         }
                         if let Some(delta) = stake.heat {
@@ -637,9 +630,9 @@ Actions and atmosphere only — no quoted speech."
             .iter()
             .filter(|beat| {
                 let b = beat.to_lowercase();
-                !others.iter().any(|other| {
-                    b.contains(other) && (b.contains('💬') || b.contains(" said "))
-                })
+                !others
+                    .iter()
+                    .any(|other| b.contains(other) && (b.contains('💬') || b.contains(" said ")))
             })
             .map(String::as_str)
             .collect();
@@ -650,11 +643,13 @@ Actions and atmosphere only — no quoted speech."
         }
     }
 
-    fn line_should_use_talk(
-        &self,
-        input: &str,
-        purpose: &PurposeResult,
-    ) -> bool {
+    fn line_should_use_talk(&self, input: &str, purpose: &PurposeResult) -> bool {
+        if matches!(
+            crate::rules::player_path_mark(input),
+            Some(crate::rules::PathMark::Action)
+        ) {
+            return false;
+        }
         if purpose.mode == TurnMode::Talk || purpose.action_hint.as_deref() == Some("talk") {
             return true;
         }
@@ -919,15 +914,14 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
         if stake.dc.is_some() || self.world.soft_resolved.iter().any(|id| id == &flag.id) {
             return;
         }
-        let npc = flag
-            .name
-            .clone()
-            .unwrap_or_else(|| flag.id.clone());
+        let npc = flag.name.clone().unwrap_or_else(|| flag.id.clone());
         if let Some(delta) = stake.attitude {
-            self.world.situation.apply(crate::worlds::SituationKnob::Attitude {
-                npc: npc.clone(),
-                delta,
-            });
+            self.world
+                .situation
+                .apply(crate::worlds::SituationKnob::Attitude {
+                    npc: npc.clone(),
+                    delta,
+                });
             if let Some(id) = NpcId::parse(&npc) {
                 let _ = crate::activity::maybe_grant_quest_follow(&mut self.world, id);
             }
@@ -1066,10 +1060,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
         };
 
         let arrival = self.scene_arrival_line(llm, player_line).await;
-        vec![
-            format_narrator_line(&transition),
-            arrival,
-        ]
+        vec![format_narrator_line(&transition), arrival]
     }
 
     /// Description tags for quest + ambient faces here.
@@ -1207,7 +1198,10 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             TalkFocus::Quest(NpcId::Groll) => {
                 vec![
                     format!("has_password={}", self.world.player.has_password),
-                    format!("noticed_storage_seal={}", self.world.player.noticed_storage_seal),
+                    format!(
+                        "noticed_storage_seal={}",
+                        self.world.player.noticed_storage_seal
+                    ),
                     format!("groll_rebuffed={}", self.world.player.groll_rebuffed),
                 ]
             }
@@ -1303,7 +1297,9 @@ Spotlight (already in the room — place it in this picture in your own words; d
 
         let mut events = Vec::new();
         if let Some((success, detail)) = infer_action_outcome(&locked_outcome, &fallback) {
-            events.push(GameEvent::Narration(format_action_outcome(success, &detail)));
+            events.push(GameEvent::Narration(format_action_outcome(
+                success, &detail,
+            )));
         }
         events.push(GameEvent::Narration(format_narrator_line(&line)));
         events
@@ -1343,7 +1339,11 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
     }
 
     /// Handle one player line: rules → Purpose → Query/Talk/Act → legality → Check → Apply → paint.
-    pub async fn handle_line(&mut self, input: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
+    pub async fn handle_line(
+        &mut self,
+        input: &str,
+        llm: Option<&dyn LlmClient>,
+    ) -> Vec<GameEvent> {
         if self.ended.is_some() {
             return vec![GameEvent::Narration(
                 "The scene has ended. Start again with Play Tavern.".into(),
@@ -1443,9 +1443,10 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             events.push(GameEvent::Ended(SceneEnd::Death));
         }
 
-        if let Some(GameEvent::Narration(first)) = events.iter().find(|e| {
-            matches!(e, GameEvent::Narration(s) if !s.contains("HP ") && s.len() > 8)
-        }) {
+        if let Some(GameEvent::Narration(first)) = events
+            .iter()
+            .find(|e| matches!(e, GameEvent::Narration(s) if !s.contains("HP ") && s.len() > 8))
+        {
             let summary: String = first.chars().take(100).collect();
             self.push_memory(summary);
         }
@@ -1472,6 +1473,10 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         };
         let normalized = self.lexicon.normalize(input);
 
+        if let Some(mark) = crate::rules::player_path_mark(input) {
+            return RouteOutcome::Purpose(purpose_from_player_mark(mark, &normalized));
+        }
+
         if crate::rounds::is_opaque_command(&normalized) {
             return RouteOutcome::Store(crate::rounds::unknown_command_line().into());
         }
@@ -1496,7 +1501,9 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             return RouteOutcome::Purpose(LexiconRoute::Dict.to_purpose_result());
         }
 
-        if let Some(name) = detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc) {
+        if let Some(name) =
+            detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc)
+        {
             if is_entity_directed_action(&normalized) {
                 return RouteOutcome::Store(missing_entity_line(&name));
             }
@@ -1568,6 +1575,11 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             purpose_heuristic(input)
         };
 
+        // The organ's own ambiguous result is a refusal. Do not rewrite it into chatter or an act.
+        if purpose.mode == TurnMode::Ambiguous && purpose.confidence.is_some() {
+            return RouteOutcome::Purpose(purpose);
+        }
+
         if purpose.mode == TurnMode::Ambiguous && !clarify::purpose_is_dangerous(&purpose) {
             let lex_hits = self.lexicon.match_hits(&normalized).len();
             if clarify::is_unmatched_chatter(&normalized, lex_hits) {
@@ -1634,7 +1646,14 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 let rest = match mode {
                     TurnMode::Query => self.handle_query(input, purpose, llm).await,
                     TurnMode::Act => self.handle_act(input, purpose, llm).await,
-                    TurnMode::Ambiguous => self.handle_flavor_talk(input, &[], llm).await,
+                    TurnMode::Observe => {
+                        let mut look = purpose.clone();
+                        look.action_hint = Some("look".into());
+                        self.handle_act(input, &look, llm).await
+                    }
+                    TurnMode::Ambiguous => {
+                        vec![GameEvent::Narration(Self::purpose_refusal_line().into())]
+                    }
                     TurnMode::Talk => unreachable!(),
                 };
                 events.extend(rest);
@@ -1696,9 +1715,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             ClarifyResolution::TopicChoice { targets } => {
                 self.handle_flavor_talk(&original, &targets, llm).await
             }
-            ClarifyResolution::YieldFlavor => {
-                self.handle_flavor_talk(&original, &[], llm).await
-            }
+            ClarifyResolution::YieldFlavor => self.handle_flavor_talk(&original, &[], llm).await,
         }
     }
 
@@ -1719,9 +1736,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         if crate::rules::is_npc_addressed_social(&lower)
             && crate::prices::match_price_query(&lower).is_none()
             && (!crate::rules::extract_npc_targets(&lower).is_empty()
-                && (lower.contains('?')
-                    || lower.contains("hello")
-                    || lower.contains("thanks")))
+                && (lower.contains('?') || lower.contains("hello") || lower.contains("thanks")))
         {
             let talk_purpose = PurposeResult {
                 mode: TurnMode::Talk,
@@ -1763,9 +1778,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             || lower.contains("do i have")
             || lower.contains("what do i have")
         {
-            return self
-                .apply_action(PlayerAction::Inventory, input, llm)
-                .await;
+            return self.apply_action(PlayerAction::Inventory, input, llm).await;
         }
         if is_player_self_query(&lower)
             || purpose.action_hint.as_deref() == Some("sheet")
@@ -1878,13 +1891,18 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         purpose: &PurposeResult,
         llm: Option<&dyn LlmClient>,
     ) -> Vec<GameEvent> {
-        // Talk purpose: do not let presence Ask/Look steal the turn ("Sally is here.").
-        if let Some(events) =
-            crate::direction::try_specific_skip_character_presence(self, input, llm).await
-        {
-            // Only keep non-person Talk / creature-object results from direction.
-            // Character Ask/Look already skipped; Character Talk returns None.
-            return events;
+        // Quotes are dialog even when the words name a prop or a physical verb.
+        if !matches!(
+            crate::rules::player_path_mark(input),
+            Some(crate::rules::PathMark::Dialog)
+        ) {
+            if let Some(events) =
+                crate::direction::try_specific_skip_character_presence(self, input, llm).await
+            {
+                // Only keep non-person Talk / creature-object results from direction.
+                // Character Ask/Look already skipped; Character Talk returns None.
+                return events;
+            }
         }
         let normalized = self.lexicon.normalize(input);
         if is_soft_search_line(&normalized) {
@@ -1968,15 +1986,34 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             }
         }
 
-        // Purpose / slang named someone not in the candidate pile — resolve for
-        // NotPresent miss or ambient/goblin alias that bind_named_subject missed.
-        let purpose_tag = purpose.targets.first().map(|s| s.as_str());
-        if let Some(request) = self.talk_request_from_input(purpose_tag, input) {
-            match self.scene.resolve_talk_target(&self.world, Some(request.clone())) {
+        // A name in the line that missed the candidate pile (absent NPC, alias).
+        // Do not trust purpose.targets here — the classifier often fills the greeter
+        // (Sally) when the line never says her name.
+        let lower = crate::slang::normalize(input);
+        if let Some((id, _)) = crate::npc_bind::bind_npc_mention(&lower, &interests) {
+            let request = Some(crate::scene::TalkRequest::Quest(id));
+            match self.scene.resolve_talk_target(&self.world, request) {
                 Ok(focus) => {
                     let npc = match focus {
+                        TalkFocus::Quest(qid) => Some(qid.slug().to_string()),
+                        TalkFocus::Ambient(aid) => Some(aid),
+                    };
+                    events.push(self.talk_bind_debug(npc.as_deref(), input));
+                    events.extend(self.talk(npc, input, llm).await);
+                    return events;
+                }
+                Err(miss) => {
+                    events.push(Self::talk_miss(miss.message()));
+                    return events;
+                }
+            }
+        }
+        if let Some(request) = self.talk_request_from_input(None, input) {
+            match self.scene.resolve_talk_target(&self.world, Some(request)) {
+                Ok(focus) => {
+                    let npc = match &focus {
                         TalkFocus::Quest(id) => Some(id.slug().to_string()),
-                        TalkFocus::Ambient(id) => Some(id),
+                        TalkFocus::Ambient(id) => Some(id.clone()),
                     };
                     events.push(self.talk_bind_debug(npc.as_deref(), input));
                     events.extend(self.talk(npc, input, llm).await);
@@ -1989,54 +2026,24 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             }
         }
 
-        // No verified named subject — sticky only for pronoun / follow-up cues.
-        let lower = crate::slang::normalize(input);
-        let sticky_ok = line_has_address_pronoun(&lower) || line_uses_sticky_subject(&lower);
-        let npc_tag = if sticky_ok {
-            self.scene
-                .selector_focus_if_present(&self.world)
-                .map(|f| match f {
-                    TalkFocus::Quest(id) => id.slug().to_string(),
-                    TalkFocus::Ambient(id) => id,
-                })
-        } else {
-            None
-        };
-
-        if sticky_ok && npc_tag.is_some() {
-            let tag = ActionTag {
-                action: "talk".into(),
-                npc: npc_tag.clone(),
-                location: None,
-                confidence: Some(3),
-                reason: Some("sticky subject".into()),
-            };
-            if !self.action_possible(&tag) {
-                events.push(Self::talk_miss(
-                    "That isn't possible right now — not with what's in front of you.",
-                ));
-                return events;
-            }
-            events.push(self.talk_bind_debug(npc_tag.as_deref(), input));
-            let request = self.talk_request_from_input(npc_tag.as_deref(), input);
-            if let Err(miss) = self.scene.resolve_talk_target(&self.world, request) {
-                events.push(Self::talk_miss(miss.message()));
-                return events;
-            }
-            events.extend(self.talk(npc_tag, input, llm).await);
-            return events;
-        }
-
-        if is_directed_talk_line(input) {
+        if addresses_unbound_name(input) {
             // Named someone we could not bind — miss, do not invent a speaker or steal sticky.
-            events.push(Self::talk_miss(
-                "No one by that name is here to talk to.",
-            ));
+            events.push(Self::talk_miss("No one by that name is here to talk to."));
             return events;
         }
 
-        // Undirected without sticky cue: scene main greeter, sole face, self-talk, or ignore.
-        // Do not resume last_talk here — that steal is reserved for explicit sticky cues.
+        // Unnamed line: previous character outweighs the scene greeter (Sally in the hall).
+        if let Some(focus) = self.scene.selector_focus_if_present(&self.world) {
+            let npc = match &focus {
+                TalkFocus::Quest(id) => Some(id.slug().to_string()),
+                TalkFocus::Ambient(id) => Some(id.clone()),
+            };
+            events.push(GameEvent::Debug("Talk bind previous".into()));
+            events.extend(self.talk(npc, input, llm).await);
+            return events;
+        }
+
+        // No prior focus: scene main greeter, sole face, self-talk, or ignore.
         if let Some(focus) = SceneCoordinator::scene_main(&self.world) {
             let npc = match &focus {
                 TalkFocus::Quest(id) => Some(id.slug().to_string()),
@@ -2085,10 +2092,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             } else {
                 "PC self-talk authored".into()
             }),
-            GameEvent::Narration(format_player_display(
-                self.player_display_name(),
-                &parts,
-            )),
+            GameEvent::Narration(format_player_display(self.player_display_name(), &parts)),
         ];
         let place = self.world.location.display_name();
         let beat = if let Some(llm) = llm {
@@ -2129,6 +2133,20 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
     ) -> Vec<GameEvent> {
         if self.line_should_use_talk(input, purpose) {
             return self.handle_talk(input, purpose, llm).await;
+        }
+        let normalized_act = self.lexicon.normalize(input);
+        if crate::rules::is_hands_on_object(&normalized_act)
+            && self.world.location == Location::MainHall
+            && ["panel", "seam", "wall"]
+                .iter()
+                .any(|w| normalized_act.contains(w))
+        {
+            self.world.player.noticed_storage_seal = true;
+            return vec![GameEvent::Narration(
+                "A panel on the far wall sits a little proud of the others. The seam looks sealed — \
+it will not give without something you do not have yet."
+                    .into(),
+            )];
         }
         if let Some(events) = self.combat_utility_act(input, llm).await {
             return events;
@@ -2180,9 +2198,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                             && !normalized.contains("look for")
                             && !normalized.contains("search for")))
                 {
-                    return self
-                        .apply_action(PlayerAction::Look, input, llm)
-                        .await;
+                    return self.apply_action(PlayerAction::Look, input, llm).await;
                 }
                 if purpose.action_hint.as_deref() == Some("look")
                     || normalized.contains("look for")
@@ -2192,10 +2208,9 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                     if let Some(events) = self.author_soft_detail(input, llm).await {
                         return events;
                     }
-                    return vec![GameEvent::Narration(format_narrator_line(&look_scene_line(
-                        &self.world,
-                        &self.scene,
-                    )))];
+                    return vec![GameEvent::Narration(format_narrator_line(
+                        &look_scene_line(&self.world, &self.scene),
+                    ))];
                 }
             }
             if let Some(name) =
@@ -2264,7 +2279,16 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 summary: purpose.summary.clone(),
             };
         }
-        if let Some(hint) = purpose.action_hint.as_deref() {
+        let bound = purpose
+            .action_hint
+            .as_deref()
+            .filter(|hint| crate::rules::hint_subject_ok(hint, &purpose.targets, input));
+        let rebound = if bound.is_none() {
+            crate::rules::social_pressure_hint(&crate::slang::normalize(input))
+        } else {
+            None
+        };
+        if let Some(hint) = bound.or(rebound) {
             let dest = if hint == "go" {
                 resolve_travel(&self.world, input).map(|l| l.plan_tag().to_string())
             } else {
@@ -2283,8 +2307,22 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 summary: purpose.summary.clone(),
             };
         }
-        // Missed hint: thin heuristic fallback (not catalog LLM authority).
-        heuristic_interpret_plan(input, self.world.location.display_name())
+        // Missed hint: thin heuristic fallback. Drop any step whose catalog id
+        // belongs to someone the line did not name.
+        let plan = heuristic_interpret_plan(input, self.world.location.display_name());
+        let steps = plan
+            .steps
+            .into_iter()
+            .filter(|tag| crate::rules::hint_subject_ok(&tag.action, &purpose.targets, input))
+            .collect();
+        ActionPlan {
+            steps,
+            summary: plan.summary,
+        }
+    }
+
+    fn purpose_refusal_line() -> &'static str {
+        "That doesn't connect to anyone or anything here."
     }
 
     /// Drop impossible / junk steps (e.g. impress+pay after a door intimidation).
@@ -2315,7 +2353,12 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 && self.world.location == Location::Outside
                 && matches!(
                     tag.action.as_str(),
-                    "fight" | "impress_dremis" | "pay_scam" | "give_password" | "persuade_groll" | "look"
+                    "fight"
+                        | "impress_dremis"
+                        | "pay_scam"
+                        | "give_password"
+                        | "persuade_groll"
+                        | "look"
                 )
             {
                 tag = ActionTag {
@@ -2365,7 +2408,8 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             }
         }
         if steps.is_empty() {
-            let fallback = heuristic_interpret_plan(player_text, self.world.location.display_name());
+            let fallback =
+                heuristic_interpret_plan(player_text, self.world.location.display_name());
             for tag in fallback.steps {
                 if tag.action == "pay_scam" && !pay_intent {
                     continue;
@@ -2400,8 +2444,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 let npc = tag.npc.as_deref().unwrap_or("");
                 if npc == "dewr" || npc == "goblin" || (npc.is_empty() && loc == Location::Outside)
                 {
-                    self.world.dewr.alive
-                        && matches!(loc, Location::Outside | Location::MainHall)
+                    self.world.dewr.alive && matches!(loc, Location::Outside | Location::MainHall)
                 } else if npc == "groll" {
                     self.world.groll.alive && loc == Location::MainHall
                 } else if npc == "dremis" {
@@ -2422,9 +2465,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                     && self.world.sword_offer_available
                     && !self.world.sword_offer_taken
             }
-            "give_password" => {
-                loc == Location::StorageRoom && self.world.player.has_password
-            }
+            "give_password" => loc == Location::StorageRoom && self.world.player.has_password,
             "impress_dremis" => {
                 loc == Location::StorageRoom
                     && self.world.player.aura_cleared
@@ -2683,7 +2724,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             Location::Kitchen | Location::Upstairs | Location::StorageRoom
         ) && self.world.location == Location::Outside
         {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — still outside; must deal with the doorway first.",
                     vec!["blocked=true".into(), "still_outside=true".into()],
@@ -2695,7 +2737,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
 
         if loc == Location::StorageRoom && !self.world.player.has_password {
             self.world.player.noticed_storage_seal = true;
-            return self.say(
+            return self
+                .say(
                     llm,
                     "A wall seam does not yield. Something is missing — do not name what.",
                     vec![
@@ -2716,24 +2759,18 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         let seat = self.acting_seat.clone();
         self.world.set_acting_seat_scene(&seat, loc);
         // Soft followers pad along with the acting seat.
-        let follow_lines =
-            crate::soft_play::tick_followers(&mut self.soft, loc, &mut self.rng);
+        let follow_lines = crate::soft_play::tick_followers(&mut self.soft, loc, &mut self.rng);
         self.ensure_ambient_cast(llm).await;
         self.ensure_soft_scene(llm).await;
         self.arrival_narrated = true;
-        let mut lines = self.describe_scene_change(llm, Some(player_line), from).await;
+        let mut lines = self
+            .describe_scene_change(llm, Some(player_line), from)
+            .await;
         lines.extend(follow_lines);
-        lines
-            .into_iter()
-            .map(GameEvent::Narration)
-            .collect()
+        lines.into_iter().map(GameEvent::Narration).collect()
     }
 
-    async fn stay_put(
-        &mut self,
-        player_line: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Vec<GameEvent> {
+    async fn stay_put(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
         let exits = crate::bind::ways_out(&self.world);
         let listed = if exits.is_empty() {
             "none".to_string()
@@ -2790,8 +2827,9 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
 
         self.world.player.met_dewr = true;
         self.world.first_talk_pending = false;
-        let npc_fallback = "*cackles and grabs your shoulder* \"Nice try, sweetheart — coin or walk.\""
-            .to_string();
+        let npc_fallback =
+            "*cackles and grabs your shoulder* \"Nice try, sweetheart — coin or walk.\""
+                .to_string();
         let locked = vec![
             format!("check={}", kind.label()),
             format!("success=false"),
@@ -2802,26 +2840,16 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         ];
         let mut events = vec![GameEvent::Narration(report)];
         events.extend(
-            self.npc_reply(
-                &focus,
-                player_line,
-                locked,
-                Some(false),
-                &npc_fallback,
-                llm,
-            )
-            .await,
+            self.npc_reply(&focus, player_line, locked, Some(false), &npc_fallback, llm)
+                .await,
         );
         events
     }
 
-    async fn pay_scam(
-        &mut self,
-        player_line: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Vec<GameEvent> {
+    async fn pay_scam(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
         if self.world.player.dewr_scam_cleared {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "No toll left to pay.",
                     vec!["blocked=true".into(), "toll_already_cleared=true".into()],
@@ -2831,7 +2859,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if !self.world.dewr.alive {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "No collector left to take coin.",
                     vec!["blocked=true".into(), "collector_gone=true".into()],
@@ -2841,7 +2870,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.location != Location::Outside && self.world.location != Location::MainHall {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "No toll collector in this place.",
                     vec!["blocked=true".into()],
@@ -2851,7 +2881,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.gold < Self::SCAM_FEE {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Player digs for coin and comes up short.",
                     vec!["blocked=true".into(), "not_enough_gold=true".into()],
@@ -2870,7 +2901,11 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.world.set_acting_seat_scene(&seat, Location::MainHall);
         metrics::inc_rpg_scam_paid();
         metrics::inc_rpg_scam_cleared();
-        info!(fee = Self::SCAM_FEE, gold = self.world.player.gold, "dewr scam paid");
+        info!(
+            fee = Self::SCAM_FEE,
+            gold = self.world.player.gold,
+            "dewr scam paid"
+        );
         self.ensure_ambient_cast(llm).await;
         self.say(
                 llm,
@@ -3088,8 +3123,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             .iter()
             .find_map(|f| f.strip_prefix("check=").map(str::to_string));
         let card_dialog = self.focus_card_dialog(focus);
-        let situation =
-            self.dialogue_situation(focus, check_label.as_deref(), check_success);
+        let situation = self.dialogue_situation(focus, check_label.as_deref(), check_success);
         let mut line = if let Some(llm) = llm {
             generate_npc_line(
                 llm,
@@ -3122,7 +3156,10 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         );
         let staged = parse_staged_line(&line);
         events.push(GameEvent::Debug(format!("Actor speak {display_name}")));
-        events.push(GameEvent::Narration(format_npc_display(display_name, &staged)));
+        events.push(GameEvent::Narration(format_npc_display(
+            display_name,
+            &staged,
+        )));
         events
     }
 
@@ -3181,12 +3218,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             }
             TalkFocus::Ambient(aid) => {
                 let card = self.scene.ambient_card(aid);
-                let name = card
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| aid.clone());
-                let voice = card
-                    .map(|c| c.voice_tag())
-                    .unwrap_or_else(|| name.clone());
+                let name = card.map(|c| c.name.clone()).unwrap_or_else(|| aid.clone());
+                let voice = card.map(|c| c.voice_tag()).unwrap_or_else(|| name.clone());
                 let desc = card
                     .map(|c| c.description_tag())
                     .unwrap_or_else(|| name.clone());
@@ -3373,15 +3406,14 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 "Social check blocked — she's not here to charm.",
                 "She's not here to charm.",
             )),
-            CheckKind::PersuadeGrollPassword if self.world.location != Location::MainHall => Some((
-                "Social check blocked — the cloaked patron isn't here.",
-                "The cloaked patron isn't here.",
-            )),
+            CheckKind::PersuadeGrollPassword if self.world.location != Location::MainHall => {
+                Some((
+                    "Social check blocked — the cloaked patron isn't here.",
+                    "The cloaked patron isn't here.",
+                ))
+            }
             CheckKind::ChallengeDewr
-                if !matches!(
-                    self.world.location,
-                    Location::Outside | Location::MainHall
-                ) =>
+                if !matches!(self.world.location, Location::Outside | Location::MainHall) =>
             {
                 Some((
                     "Social check blocked — no goblin here to stare down.",
@@ -3391,10 +3423,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             CheckKind::SeeThroughScam
                 if self.world.player.dewr_scam_cleared
                     || !self.world.dewr.alive
-                    || !matches!(
-                        self.world.location,
-                        Location::Outside | Location::MainHall
-                    ) =>
+                    || !matches!(self.world.location, Location::Outside | Location::MainHall) =>
             {
                 Some((
                     "Social check blocked — no toll game left to call out.",
@@ -3476,9 +3505,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         // Present NPC but dread locks the tongue — Actor with locked fail when talking.
         if kind == CheckKind::ImpressDremis && !self.world.player.aura_cleared {
             let focus = Self::focus_for_check(kind);
-            if from_talk
-                && SceneCoordinator::visible_npcs(&self.world).contains(&NpcId::Dremis)
-            {
+            if from_talk && SceneCoordinator::visible_npcs(&self.world).contains(&NpcId::Dremis) {
                 self.scene.note_talk(&focus);
                 let locked = vec![
                     format!("check={}", kind.label()),
@@ -3544,13 +3571,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 }
                 CheckKind::ImpressDremis => ("dremis", format!("srd:{}", result.skill.as_str())),
             };
-            let progress_notes = self.grant_progress(
-                ProgressVerb::Talk,
-                ref_id,
-                true,
-                true,
-                Some(&skill_key),
-            );
+            let progress_notes =
+                self.grant_progress(ProgressVerb::Talk, ref_id, true, true, Some(&skill_key));
             let _ = progress_notes;
             match kind {
                 CheckKind::PersuadeGrollPassword => (
@@ -3640,9 +3662,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             .await,
         );
 
-        if result.success
-            && matches!(kind, CheckKind::ChallengeDewr | CheckKind::SeeThroughScam)
-        {
+        if result.success && matches!(kind, CheckKind::ChallengeDewr | CheckKind::SeeThroughScam) {
             let should_clear_doorway = !self.world.player.dewr_scam_cleared;
             if should_clear_doorway {
                 self.apply_doorway_clear();
@@ -3662,7 +3682,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         llm: Option<&dyn LlmClient>,
     ) -> Vec<GameEvent> {
         if self.world.location != Location::StorageRoom {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — no one here needs that word.",
                     vec!["blocked=true".into()],
@@ -3672,7 +3693,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if !self.world.player.has_password {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — player lacks the right word.",
                     vec!["blocked=true".into(), "missing_word=true".into()],
@@ -3682,7 +3704,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.aura_cleared && self.world.player.has_amulet {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Already acknowledged.",
                     vec!["already_done=true".into()],
@@ -3705,7 +3728,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
 
         if !self.world.player.has_amulet {
             self.world.player.has_amulet = true;
-            events.extend(self.say(
+            events.extend(
+                self.say(
                     llm,
                     "The figure studies the player, then offers a warm amulet. The dread lifts.",
                     vec!["gained_amulet=true".into()],
@@ -3719,13 +3743,10 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         events
     }
 
-    async fn buy_food(
-        &mut self,
-        player_line: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Vec<GameEvent> {
+    async fn buy_food(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
         if self.world.location != Location::Kitchen && self.world.location != Location::MainHall {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — food is not sold here.",
                     vec!["blocked=true".into()],
@@ -3735,7 +3756,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.gold < 5 {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — not enough gold for a meal.",
                     vec!["blocked=true".into(), "not_enough_gold=true".into()],
@@ -3747,30 +3769,30 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.world.player.gold -= 5;
         self.world.player.hp = (self.world.player.hp + 1).min(self.world.player.max_hp);
         self.say(
-                llm,
-                "Player eats a simple meal. Feels a little stronger.",
-                vec![
-                    "gold_spent=5".into(),
-                    "hp_gained=1".into(),
-                    format!("hp_now={}/{}", self.world.player.hp, self.world.player.max_hp),
-                    format!("gold_now={}", self.world.player.gold),
-                ],
-                Some(player_line),
+            llm,
+            "Player eats a simple meal. Feels a little stronger.",
+            vec![
+                "gold_spent=5".into(),
+                "hp_gained=1".into(),
                 format!(
-                    "You eat. -5 gold, +1 HP. Now HP {}/{}, gold {}.",
-                    self.world.player.hp, self.world.player.max_hp, self.world.player.gold
+                    "hp_now={}/{}",
+                    self.world.player.hp, self.world.player.max_hp
                 ),
-            )
-            .await
+                format!("gold_now={}", self.world.player.gold),
+            ],
+            Some(player_line),
+            format!(
+                "You eat. -5 gold, +1 HP. Now HP {}/{}, gold {}.",
+                self.world.player.hp, self.world.player.max_hp, self.world.player.gold
+            ),
+        )
+        .await
     }
 
-    async fn sleep(
-        &mut self,
-        player_line: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Vec<GameEvent> {
+    async fn sleep(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
         if self.world.location != Location::Upstairs {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — beds are upstairs.",
                     vec!["blocked=true".into()],
@@ -3780,7 +3802,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.gold < 25 {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — not enough gold to rent a room.",
                     vec!["blocked=true".into(), "not_enough_gold=true".into()],
@@ -3792,20 +3815,20 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.world.player.gold -= 25;
         self.world.player.hp = self.world.player.max_hp;
         self.say(
-                llm,
-                "Player rents a room and sleeps. Fully healed by morning.",
-                vec![
-                    "gold_spent=25".into(),
-                    "fully_healed=true".into(),
-                    format!("gold_now={}", self.world.player.gold),
-                ],
-                Some(player_line),
-                format!(
-                    "You rent a room and sleep. Fully healed. Gold {}.",
-                    self.world.player.gold
-                ),
-            )
-            .await
+            llm,
+            "Player rents a room and sleeps. Fully healed by morning.",
+            vec![
+                "gold_spent=25".into(),
+                "fully_healed=true".into(),
+                format!("gold_now={}", self.world.player.gold),
+            ],
+            Some(player_line),
+            format!(
+                "You rent a room and sleep. Fully healed. Gold {}.",
+                self.world.player.gold
+            ),
+        )
+        .await
     }
 
     async fn tip_sally(
@@ -3814,7 +3837,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         llm: Option<&dyn LlmClient>,
     ) -> Vec<GameEvent> {
         if self.world.location != Location::MainHall {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — she's working the tables inside.",
                     vec!["blocked=true".into()],
@@ -3824,7 +3848,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.gold < 5 {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — not enough gold to tip.",
                     vec!["blocked=true".into(), "not_enough_gold=true".into()],
@@ -3836,20 +3861,20 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.world.player.gold -= 5;
         self.world.player.sally_tip_discount = true;
         self.say(
-                llm,
-                "Player tips her 5 gold. She lights up — warmer toward the player now.",
-                vec![
-                    "gold_spent=5".into(),
-                    "tip_accepted=true".into(),
-                    format!("gold_now={}", self.world.player.gold),
-                ],
-                Some(player_line),
-                format!(
-                    "You tip her 5 gold. She lights up — warmer toward you now. Gold {}.",
-                    self.world.player.gold
-                ),
-            )
-            .await
+            llm,
+            "Player tips her 5 gold. She lights up — warmer toward the player now.",
+            vec![
+                "gold_spent=5".into(),
+                "tip_accepted=true".into(),
+                format!("gold_now={}", self.world.player.gold),
+            ],
+            Some(player_line),
+            format!(
+                "You tip her 5 gold. She lights up — warmer toward you now. Gold {}.",
+                self.world.player.gold
+            ),
+        )
+        .await
     }
 
     async fn accept_sword_trade(
@@ -3858,7 +3883,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         llm: Option<&dyn LlmClient>,
     ) -> Vec<GameEvent> {
         if self.world.location != Location::MainHall {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — trading patron not here.",
                     vec!["blocked=true".into()],
@@ -3868,7 +3894,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.sword_offer_taken || !self.world.sword_offer_available {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — no sword trade on offer.",
                     vec!["blocked=true".into()],
@@ -3878,7 +3905,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.gold < 25 {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — need more gold for the trade.",
                     vec!["blocked=true".into(), "not_enough_gold=true".into()],
@@ -3888,7 +3916,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if self.world.player.weapon != Weapon::Knife {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — patron wants the knife specifically.",
                     vec!["blocked=true".into()],
@@ -3902,20 +3931,20 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.world.sword_offer_taken = true;
         self.world.sword_offer_available = false;
         self.say(
-                llm,
-                "A patron swaps a royal sword for 25 gold and the player's knife.",
-                vec![
-                    "gold_spent=25".into(),
-                    "weapon_now=royal sword".into(),
-                    format!("gold_now={}", self.world.player.gold),
-                ],
-                Some(player_line),
-                format!(
-                    "A non-Groll patron swaps a royal sword for 25 gold and your knife. Gold {}.",
-                    self.world.player.gold
-                ),
-            )
-            .await
+            llm,
+            "A patron swaps a royal sword for 25 gold and the player's knife.",
+            vec![
+                "gold_spent=25".into(),
+                "weapon_now=royal sword".into(),
+                format!("gold_now={}", self.world.player.gold),
+            ],
+            Some(player_line),
+            format!(
+                "A non-Groll patron swaps a royal sword for 25 gold and your knife. Gold {}.",
+                self.world.player.gold
+            ),
+        )
+        .await
     }
 
     /// Tend, examine wounds, close distance, finish off, grapple — program-owned.
@@ -3952,12 +3981,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             .map(|(_, a)| *a)
             .or_else(|| {
                 if lower.contains("put a point") || lower.contains("ability score") {
-                    Ability::parse(
-                        lower
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or(""),
-                    )
+                    Ability::parse(lower.split_whitespace().last().unwrap_or(""))
                 } else {
                     None
                 }
@@ -3997,9 +4021,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .or_else(|| self.world.player.injuries.injuries.first())
                 .map(|w| w.id.clone());
             let Some(id) = id else {
-                return Some(vec![GameEvent::Narration(
-                    "No open wounds to tend.".into(),
-                )]);
+                return Some(vec![GameEvent::Narration("No open wounds to tend.".into())]);
             };
             let quality = if lower.contains("medic") || lower.contains("medicine") {
                 150
@@ -4221,9 +4243,13 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 if let Some(client) = llm {
                     let system = crate::combat::cast::classify_system_prompt(&self.gear);
                     let user = format!("Player line: {input}");
-                    match hexbee_provider::complete_json_with_retry(client, &system, &user, 2, |raw| {
-                        crate::combat::cast::parse_classify_json(raw, &self.gear)
-                    })
+                    match hexbee_provider::complete_json_with_retry(
+                        client,
+                        &system,
+                        &user,
+                        2,
+                        |raw| crate::combat::cast::parse_classify_json(raw, &self.gear),
+                    )
                     .await
                     {
                         Some(mut d) => {
@@ -4317,10 +4343,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 }
             }
             SpellSchool::Ward => {
-                let physical = matches!(
-                    gear.skill,
-                    crate::combat::SkillKey::Trap
-                );
+                let physical = matches!(gear.skill, crate::combat::SkillKey::Trap);
                 match resolve_ward(
                     &gear,
                     &mut self.world.player.gear_charges,
@@ -4421,13 +4444,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 self.sync_career_from_player();
                 let skill_key = gear.skill.as_yaml();
                 let ref_id = target.as_str();
-                let notes = self.grant_progress(
-                    ProgressVerb::Act,
-                    ref_id,
-                    true,
-                    true,
-                    Some(&skill_key),
-                );
+                let notes =
+                    self.grant_progress(ProgressVerb::Act, ref_id, true, true, Some(&skill_key));
                 self.world.last_combat_log = log.to_prompt_json();
                 let mut out = self
                     .say(
@@ -4473,7 +4491,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         });
 
         if target == NpcId::Sally {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — she has no weapon and won't fight.",
                     vec!["blocked=true".into()],
@@ -4483,12 +4502,10 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if target == NpcId::Dewr
-            && !matches!(
-                self.world.location,
-                Location::Outside | Location::MainHall
-            )
+            && !matches!(self.world.location, Location::Outside | Location::MainHall)
         {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — no goblin here to fight.",
                     vec!["blocked=true".into()],
@@ -4498,7 +4515,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if target == NpcId::Dremis && self.world.location != Location::StorageRoom {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — no one here to fight.",
                     vec!["blocked=true".into()],
@@ -4508,7 +4526,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         if target == NpcId::Dremis && !self.world.player.aura_cleared {
-            return self.say(
+            return self
+                .say(
                     llm,
                     "Blocked — dread freezes the player mid-step; cannot fight.",
                     vec!["blocked=true".into(), "aura_pins=true".into()],
@@ -4581,11 +4600,8 @@ Opening clash only; do not resolve the whole fight. Use both character cards."
             round: self.world.situation.clock_beats.max(1),
             events: vec![],
         };
-        let mut init = crate::combat::InitiativeState::start(
-            &[&player_f],
-            &[&enemy_f],
-            &mut self.rng,
-        );
+        let mut init =
+            crate::combat::InitiativeState::start(&[&player_f], &[&enemy_f], &mut self.rng);
         metrics::inc_rpg_combat_round();
         let distance = self.world.distances.get("pc", foe_slug);
         let fortress = matches!(self.world.location, Location::StorageRoom);
@@ -4694,15 +4710,14 @@ Opening clash only; do not resolve the whole fight. Use both character cards."
         if hit {
             let wkey = format!(
                 "weapon:{}",
-                self.world.player.weapon.display_name().to_lowercase().replace(' ', "_")
+                self.world
+                    .player
+                    .weapon
+                    .display_name()
+                    .to_lowercase()
+                    .replace(' ', "_")
             );
-            let notes = self.grant_progress(
-                ProgressVerb::Act,
-                foe_slug,
-                true,
-                true,
-                Some(&wkey),
-            );
+            let notes = self.grant_progress(ProgressVerb::Act, foe_slug, true, true, Some(&wkey));
             for n in notes {
                 events.push(GameEvent::Narration(format!("📈 {n}")));
             }
@@ -4842,11 +4857,7 @@ Use PC and foe cards. Honor the locked round log. No new kills or loot.\n{}",
         events
     }
 
-    async fn leave(
-        &mut self,
-        player_line: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Vec<GameEvent> {
+    async fn leave(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
         if self.world.player.has_amulet {
             self.ended = Some(SceneEnd::Victory);
             metrics::inc_rpg_victory();
@@ -4902,14 +4913,16 @@ Use PC and foe cards. Honor the locked round log. No new kills or loot.\n{}",
                 }
                 if player.is_alive() && !atk.hit && !counter.hit {
                     player.hp -= 1;
-                    events.extend(self.say(
-                        llm,
-                        "Ambush press — bodies wear the player down slightly.",
-                        vec!["chip_damage=1".into(), format!("player_hp={}", player.hp)],
-                        Some(player_line),
-                        "The press of bodies wears you down (-1 HP).".into(),
-                    )
-                    .await);
+                    events.extend(
+                        self.say(
+                            llm,
+                            "Ambush press — bodies wear the player down slightly.",
+                            vec!["chip_damage=1".into(), format!("player_hp={}", player.hp)],
+                            Some(player_line),
+                            "The press of bodies wears you down (-1 HP).".into(),
+                        )
+                        .await,
+                    );
                 }
                 break;
             }
@@ -4917,28 +4930,32 @@ Use PC and foe cards. Honor the locked round log. No new kills or loot.\n{}",
 
         if player.is_alive() {
             player.hp = 0;
-            events.extend(self.say(
-                llm,
-                "Final ambush blow — last goblin finds a gap; ambush complete.",
-                vec!["player_hp=0".into(), "ambush_complete=true".into()],
-                Some(player_line),
-                "The last goblin finds a gap in your guard. The ambush is complete.".into(),
-            )
-            .await);
+            events.extend(
+                self.say(
+                    llm,
+                    "Final ambush blow — last goblin finds a gap; ambush complete.",
+                    vec!["player_hp=0".into(), "ambush_complete=true".into()],
+                    Some(player_line),
+                    "The last goblin finds a gap in your guard. The ambush is complete.".into(),
+                )
+                .await,
+            );
         }
 
         self.world.player.hp = player.hp;
         self.ended = Some(SceneEnd::BadEnding);
         metrics::inc_rpg_bad_ending();
         info!("scene end: bad ending (ambush)");
-        events.extend(self.say(
-            llm,
-            "Bad ending — player dies in the mud outside the tavern.",
-            vec!["bad_ending=true".into(), "player_dead=true".into()],
-            Some(player_line),
-            "💀 You die in the mud outside the tavern. Bad ending.".into(),
-        )
-        .await);
+        events.extend(
+            self.say(
+                llm,
+                "Bad ending — player dies in the mud outside the tavern.",
+                vec!["bad_ending=true".into(), "player_dead=true".into()],
+                Some(player_line),
+                "💀 You die in the mud outside the tavern. Bad ending.".into(),
+            )
+            .await,
+        );
         events.push(GameEvent::Ended(SceneEnd::BadEnding));
         events
     }
@@ -4973,7 +4990,6 @@ fn has_pay_intent(lower: &str) -> bool {
                 || lower.contains("toll")))
 }
 
-
 fn default_tavern_progress_pools() -> HashMap<String, ProgressPool> {
     let mut m = HashMap::new();
     for (id, pool, per, max) in [
@@ -4992,6 +5008,27 @@ fn default_tavern_progress_pools() -> HashMap<String, ProgressPool> {
         );
     }
     m
+}
+
+fn purpose_from_player_mark(mark: crate::rules::PathMark, normalized: &str) -> PurposeResult {
+    match mark {
+        crate::rules::PathMark::Dialog => PurposeResult {
+            mode: TurnMode::Talk,
+            targets: crate::rules::extract_npc_targets(normalized),
+            summary: Some("quoted speech".into()),
+            action_hint: Some("talk".into()),
+            social_act: false,
+            confidence: Some(1.0),
+        },
+        crate::rules::PathMark::Action => PurposeResult {
+            mode: TurnMode::Act,
+            targets: vec![],
+            summary: Some("manipulate".into()),
+            action_hint: Some("manipulate".into()),
+            social_act: false,
+            confidence: Some(1.0),
+        },
+    }
 }
 
 fn format_action_outcome(success: bool, detail: &str) -> String {
@@ -5050,10 +5087,17 @@ fn line_has_address_pronoun(lower: &str) -> bool {
     words.iter().any(|w| {
         matches!(
             *w,
-            "he" | "him" | "his"
-                | "she" | "her" | "hers"
-                | "they" | "them" | "their" | "theirs"
-                | "it" | "its"
+            "he" | "him"
+                | "his"
+                | "she"
+                | "her"
+                | "hers"
+                | "they"
+                | "them"
+                | "their"
+                | "theirs"
+                | "it"
+                | "its"
         )
     })
 }
@@ -5084,9 +5128,25 @@ fn line_uses_sticky_subject(lower: &str) -> bool {
 fn is_directed_talk_line(input: &str) -> bool {
     let lower = crate::slang::normalize(input);
     const VERBS: &[&str] = &[
-        "say", "tell", "ask", "talk", "speak", "whisper", "shout", "yell", "call",
-        "insult", "threaten", "flirt", "persuade", "convince", "charm", "intimidate",
-        "hey", "hi ", "hello",
+        "say",
+        "tell",
+        "ask",
+        "talk",
+        "speak",
+        "whisper",
+        "shout",
+        "yell",
+        "call",
+        "insult",
+        "threaten",
+        "flirt",
+        "persuade",
+        "convince",
+        "charm",
+        "intimidate",
+        "hey",
+        "hi ",
+        "hello",
     ];
     // Bare greeting alone is undirected ambient — handled by ignore beat.
     let trimmed = lower.trim();
@@ -5105,6 +5165,34 @@ fn is_directed_talk_line(input: &str) -> bool {
     }) || trimmed.contains('!')
         || trimmed.contains("you ")
         || trimmed.starts_with("you")
+}
+
+/// "talk to <name>" where the name is not a known NPC or a pronoun.
+/// "you" follow-ups are not this — those stay with the previous character.
+fn addresses_unbound_name(input: &str) -> bool {
+    let lower = crate::slang::normalize(input);
+    const LEADS: &[&str] = &[
+        "talk to ",
+        "speak to ",
+        "speak with ",
+        "say to ",
+        "tell ",
+        "ask ",
+    ];
+    let Some(rest) = LEADS.iter().find_map(|lead| {
+        lower
+            .strip_prefix(lead)
+            .or_else(|| lower.find(lead).map(|i| &lower[i + lead.len()..]))
+    }) else {
+        return false;
+    };
+    let rest = rest.split(':').next().unwrap_or(rest);
+    const SKIP: &[&str] = &[
+        "the", "a", "an", "that", "this", "my", "your", "you", "me", "him", "her", "them",
+        "someone", "somebody", "anyone", "please", "about", "for", "with",
+    ];
+    rest.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.len() >= 3 && !SKIP.contains(&w))
 }
 
 fn ignore_talk_beat(location: &str) -> String {
@@ -5149,7 +5237,10 @@ fn infer_action_outcome(locked: &[String], fallback: &str) -> Option<(bool, Stri
             .unwrap_or_else(|| "action check".into());
         return Some((ok, detail));
     }
-    if locked.iter().any(|o| o == "player_down=true" || o == "bad_ending=true") {
+    if locked
+        .iter()
+        .any(|o| o == "player_down=true" || o == "bad_ending=true")
+    {
         return Some((false, first_sentence(fallback)));
     }
     if locked.iter().any(|o| {
@@ -5196,7 +5287,11 @@ fn format_attack(r: &crate::combat::AttackResult) -> String {
         return r.log_line.clone();
     }
     let verb_hit = if r.attacker == "You" { "hit" } else { "hits" };
-    let verb_miss = if r.attacker == "You" { "miss" } else { "misses" };
+    let verb_miss = if r.attacker == "You" {
+        "miss"
+    } else {
+        "misses"
+    };
     if r.hit {
         format!(
             "💥 {} {} {} (wound · vitality now {}).",
@@ -5265,6 +5360,8 @@ fn default_npc_line(npc: NpcId, world: &WorldState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::organs::PurposeResult;
+    use crate::rules::TurnMode;
     use hexbee_provider::FakeLlm;
 
     #[tokio::test]
@@ -5325,11 +5422,11 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(game.world.player.gold, gold_before, "intimidate must not pay");
-        assert!(
-            game.world.dewr.alive,
-            "intimidate must not auto-kill Dewr"
+        assert_eq!(
+            game.world.player.gold, gold_before,
+            "intimidate must not pay"
         );
+        assert!(game.world.dewr.alive, "intimidate must not auto-kill Dewr");
         assert!(
             events.iter().any(|e| matches!(e, GameEvent::Narration(s) if
                 s.contains("🎲")
@@ -5341,7 +5438,9 @@ mod tests {
             "expected challenge check, got {events:?}"
         );
         assert!(
-            !events.iter().any(|e| matches!(e, GameEvent::Narration(s) if s.contains("Combat"))),
+            !events
+                .iter()
+                .any(|e| matches!(e, GameEvent::Narration(s) if s.contains("Combat"))),
             "intimidate must not start combat, got {events:?}"
         );
     }
@@ -5449,7 +5548,11 @@ mod tests {
             r#"{"line":"EXTRA_PAINT if needed."}"#,
         ]);
         let events = game
-            .fight(Some(NpcId::Dewr), "I attack the goblin", Some(&llm as &dyn LlmClient))
+            .fight(
+                Some(NpcId::Dewr),
+                "I attack the goblin",
+                Some(&llm as &dyn LlmClient),
+            )
             .await;
         assert!(
             events
@@ -5486,6 +5589,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn groll_accusation_cannot_schedule_dewrs_challenge() {
+        let game = TavernGame::new(Some(1));
+        let purpose = PurposeResult {
+            mode: TurnMode::Act,
+            targets: vec!["groll".into()],
+            summary: None,
+            action_hint: Some("challenge_dewr".into()),
+            social_act: true,
+            confidence: Some(1.0),
+        };
+        let plan = game.purpose_to_plan("tell Groll his fee is a scam", &purpose);
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| s.action != "challenge_dewr" && s.action != "call_out_scam"),
+            "got {:?}",
+            plan.steps
+                .iter()
+                .map(|s| s.action.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn organ_ambiguous_stays_a_refusal() {
+        let llm = FakeLlm::new([
+            "not json",
+            "not json",
+            "not json",
+            r#"{"mode":"ambiguous","targets":["Bleem"],"summary":"a dragon","action_hint":"challenge_dewr","social_act":true,"confidence":4}"#,
+        ]);
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let events = game
+            .handle_line("qzx bleem the flarp", Some(&llm as &dyn LlmClient))
+            .await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("doesn't connect"),
+            "organ refusal should stay a program line, got {text}"
+        );
+        assert!(
+            !text.contains("Sally:"),
+            "refusal must not become dialog, got {text}"
+        );
+    }
+
     #[tokio::test]
     async fn junk_intimidate_plan_cannot_pay_after_fight() {
         let game = TavernGame::new(Some(1));
@@ -5516,10 +5675,7 @@ mod tests {
             ],
             summary: Some("junk".into()),
         };
-        let cleaned = game.sanitize_plan(
-            plan,
-            "I pull out my knife to intimidate the goblin",
-        );
+        let cleaned = game.sanitize_plan(plan, "I pull out my knife to intimidate the goblin");
         assert_eq!(cleaned.steps.len(), 1);
         assert_eq!(cleaned.steps[0].action, "challenge_dewr");
     }
@@ -5542,7 +5698,8 @@ mod tests {
             game.world.player.hp = game.world.player.max_hp;
             game.world.player.injuries = crate::combat::InjurySheet::default();
             game.world.location = Location::Outside;
-            game.handle_line("I attack the goblin with my knife", None).await;
+            game.handle_line("I attack the goblin with my knife", None)
+                .await;
         }
         assert!(finished || !game.world.dewr.alive, "expected Dewr to die");
         assert!(game.world.player.dewr_scam_cleared);
@@ -5589,7 +5746,9 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         assert_eq!(game.world.location, Location::Outside);
         let blocked = game.handle_line("enter", None).await;
-        assert!(blocked.iter().any(|e| matches!(e, GameEvent::Narration(s) if s.contains("blocks"))));
+        assert!(blocked
+            .iter()
+            .any(|e| matches!(e, GameEvent::Narration(s) if s.contains("blocks"))));
         assert_eq!(game.world.location, Location::Outside);
         game.handle_line("pay", None).await;
         assert!(game.world.player.dewr_scam_cleared);
@@ -5629,9 +5788,8 @@ mod tests {
         game.world.location = Location::StorageRoom;
         game.world.player.aura_cleared = true;
         // Face build: Persuasion proficient, boost CHA for reliable success vs DC 16.
-        game.world.player.build = crate::skills::CharacterBuild::from_preset(
-            crate::skills::BuildPreset::Face,
-        );
+        game.world.player.build =
+            crate::skills::CharacterBuild::from_preset(crate::skills::BuildPreset::Face);
         game.world.player.build.abilities.cha = 20; // +5 +2 prof = +7
         let mut won = false;
         for _ in 0..30 {
@@ -5815,9 +5973,7 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
-        let events = game
-            .handle_line("How much for a room, Sally?", None)
-            .await;
+        let events = game.handle_line("How much for a room, Sally?", None).await;
         let text = events
             .iter()
             .filter_map(|e| match e {
@@ -5864,9 +6020,7 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
-        let events = game
-            .handle_line("How much for a room, Dewr?", None)
-            .await;
+        let events = game.handle_line("How much for a room, Dewr?", None).await;
         let text = events
             .iter()
             .filter_map(|e| match e {
@@ -5951,9 +6105,7 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
-        let events = game
-            .handle_line("Anyone around in this hall?", None)
-            .await;
+        let events = game.handle_line("Anyone around in this hall?", None).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -6063,7 +6215,10 @@ mod tests {
                 text.contains("stairs") || text.to_lowercase().contains("upstairs"),
                 "arrival should describe the climb, got {text}"
             );
-            assert!(game.take_arrival_narrated(), "{line} should mark the arrival told");
+            assert!(
+                game.take_arrival_narrated(),
+                "{line} should mark the arrival told"
+            );
         }
     }
 
@@ -6126,7 +6281,9 @@ mod tests {
             )
             .await;
         assert!(
-            events.iter().any(|e| matches!(e, GameEvent::Narration(s) if s.contains("🎲"))),
+            events
+                .iter()
+                .any(|e| matches!(e, GameEvent::Narration(s) if s.contains("🎲"))),
             "expected skill roll, got {events:?}"
         );
         assert!(
@@ -6147,7 +6304,9 @@ mod tests {
             .handle_line("say to groll: my pants are blue", None)
             .await;
         assert!(
-            !events.iter().any(|e| matches!(e, GameEvent::Narration(s) if s.contains("🎲"))),
+            !events
+                .iter()
+                .any(|e| matches!(e, GameEvent::Narration(s) if s.contains("🎲"))),
             "banter must not roll, got {events:?}"
         );
         assert!(
@@ -6161,7 +6320,9 @@ mod tests {
 
     #[tokio::test]
     async fn talk_npc_replies_without_player_echo() {
-        let llm = hexbee_provider::FakeLlm::new([r#"{"line":"*grins* \"Well hello there, traveler.\""}"#]);
+        let llm = hexbee_provider::FakeLlm::new([
+            r#"{"line":"*grins* \"Well hello there, traveler.\""}"#,
+        ]);
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
@@ -6197,9 +6358,7 @@ mod tests {
     #[tokio::test]
     async fn clarify_kernel_word_asks_before_command() {
         let mut game = TavernGame::new(Some(1));
-        let events = game
-            .handle_line("I yell options at the goblin", None)
-            .await;
+        let events = game.handle_line("I yell options at the goblin", None).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -6299,10 +6458,7 @@ mod tests {
                 !text.contains('💬'),
                 "opaque must not summon NPC speech, got {text}"
             );
-            assert!(
-                !game.line_spends_turn(cmd),
-                "{cmd} must not spend the seat"
-            );
+            assert!(!game.line_spends_turn(cmd), "{cmd} must not spend the seat");
         }
     }
 
@@ -6361,9 +6517,7 @@ mod tests {
             !look_text.contains("one command per turn"),
             "bare look must pass, got {look_text}"
         );
-        let talk = game
-            .handle_line("talk to the cloaked figure", None)
-            .await;
+        let talk = game.handle_line("talk to the cloaked figure", None).await;
         let talk_text = talk
             .iter()
             .filter_map(|e| match e {
@@ -6503,7 +6657,11 @@ mod tests {
             confidence: None,
         };
         let events = game
-            .handle_talk("hey sally, nice night", &purpose, Some(&llm as &dyn hexbee_provider::LlmClient))
+            .handle_talk(
+                "hey sally, nice night",
+                &purpose,
+                Some(&llm as &dyn hexbee_provider::LlmClient),
+            )
             .await;
         assert!(
             events.iter().any(|e| matches!(
@@ -6571,7 +6729,10 @@ mod tests {
             .join("\n");
         assert!(text.contains("STR"), "got {text}");
         assert!(text.contains("CHA"), "got {text}");
-        assert!(text.contains("Persuasion") || text.contains("Proficient"), "got {text}");
+        assert!(
+            text.contains("Persuasion") || text.contains("Proficient"),
+            "got {text}"
+        );
     }
 
     #[tokio::test]
@@ -6645,7 +6806,9 @@ mod tests {
             "soft detail must not appear in Present until observed, got {roster_before}"
         );
 
-        let animals = game.handle_line("Are there any animals in the Tavern?", None).await;
+        let animals = game
+            .handle_line("Are there any animals in the Tavern?", None)
+            .await;
         let animal_text = animals
             .iter()
             .filter_map(|e| match e {
@@ -6673,7 +6836,10 @@ mod tests {
         );
 
         let roster = game.present_roster_lines().join("\n");
-        assert!(roster.contains("kitty"), "observed soft detail may appear in Present, got {roster}");
+        assert!(
+            roster.contains("kitty"),
+            "observed soft detail may appear in Present, got {roster}"
+        );
         assert!(
             !roster.contains("kitchen door"),
             "furniture stays off sticky Present, got {roster}"
@@ -6739,10 +6905,8 @@ mod tests {
     #[test]
     fn look_grants_no_exp_talk_drains_pool() {
         let mut game = TavernGame::new(Some(1));
-        game.characters_dir = std::env::temp_dir().join(format!(
-            "hexbee_prog_{}",
-            std::process::id()
-        ));
+        game.characters_dir =
+            std::env::temp_dir().join(format!("hexbee_prog_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&game.characters_dir);
         game.career = crate::progress::PlayerCareer::default();
         game.world.exp_spent = crate::progress::ExpSpentLedger::default();
@@ -6874,7 +7038,10 @@ mod tests {
             text.contains("Groll") || text.to_lowercase().contains("dragon-newt"),
             "expected Groll card, got {text}"
         );
-        assert!(!text.contains("Ways out"), "must not dump room survey, got {text}");
+        assert!(
+            !text.contains("Ways out"),
+            "must not dump room survey, got {text}"
+        );
     }
 
     #[tokio::test]
@@ -6977,10 +7144,7 @@ mod tests {
             .lines()
             .filter(|l| l.contains('🐉') || l.contains("Groll:"))
             .collect();
-        assert!(
-            !groll_bits.is_empty(),
-            "expected Groll reply, got {text}"
-        );
+        assert!(!groll_bits.is_empty(), "expected Groll reply, got {text}");
         assert!(
             groll_bits.iter().all(|l| !l.contains("please talk to me")),
             "Groll must not echo player speech, got {text}"
@@ -6998,7 +7162,10 @@ mod tests {
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
         let events = game
-            .handle_line("talk to groll", Some(&llm as &dyn hexbee_provider::LlmClient))
+            .handle_line(
+                "talk to groll",
+                Some(&llm as &dyn hexbee_provider::LlmClient),
+            )
             .await;
         assert!(
             events.iter().any(|e| matches!(
@@ -7020,8 +7187,10 @@ mod tests {
             "expected player then Groll beats, got {text}"
         );
         assert!(
-            !text.lines().any(|l| (l.contains('🐉') || l.contains("Groll:"))
-                && l.to_lowercase().contains("talk to groll")),
+            !text
+                .lines()
+                .any(|l| (l.contains('🐉') || l.contains("Groll:"))
+                    && l.to_lowercase().contains("talk to groll")),
             "NPC must not speak the raw command, got {text}"
         );
     }
@@ -7031,9 +7200,7 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
-        let events = game
-            .handle_line("talk to the purple emperor", None)
-            .await;
+        let events = game.handle_line("talk to the purple emperor", None).await;
         let text = events
             .iter()
             .filter_map(|e| match e {
@@ -7120,6 +7287,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unnamed_followup_stays_with_groll_not_sally() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let _ = game.handle_line("talk to groll", None).await;
+        assert_eq!(game.scene.last_talk, Some(NpcId::Groll));
+        let events = game.handle_line("hello", None).await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                GameEvent::Debug(s) if s.contains("Talk bind previous")
+            )),
+            "unnamed follow-up should stay on the previous character, got {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                GameEvent::Debug(s) if s.contains("Talk bind scene main")
+            )),
+            "must not fall through to Sally the greeter, got {events:?}"
+        );
+        assert!(
+            text.contains("Groll") || text.contains('🐉'),
+            "expected Groll, got {text}"
+        );
+        assert_eq!(game.scene.last_talk, Some(NpcId::Groll));
+    }
+
+    #[tokio::test]
     async fn groll_banter_hints_explore_and_rebuffs() {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
@@ -7186,6 +7390,86 @@ mod tests {
         assert!(
             text.to_lowercase().contains("panel") || text.to_lowercase().contains("seam"),
             "expected panel/seam look, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn press_panel_is_act_not_talk_to_sally() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.scene.note_talk(&TalkFocus::Quest(NpcId::Sally));
+        let events = game
+            .handle_line("I press on the panel on the wall.", None)
+            .await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            game.world.player.noticed_storage_seal,
+            "pressing the panel should notice the seal, got {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("sealed") || text.to_lowercase().contains("seam"),
+            "expected the sealed panel, got {text}"
+        );
+        assert!(
+            !text.contains("Sally:") && !text.contains("Welcome in"),
+            "press must not become talk to Sally, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn star_press_is_action_and_quotes_are_dialog() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let starred = game
+            .handle_line("*press on the panel on the wall*", None)
+            .await;
+        let star_text = starred
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            game.world.player.noticed_storage_seal,
+            "starred press is an action, got {star_text}"
+        );
+        assert!(
+            !star_text.contains("Sally:"),
+            "starred press must not become dialog, got {star_text}"
+        );
+
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let quoted = game
+            .handle_line("\"I press on the panel on the wall.\"", None)
+            .await;
+        let quote_text = quoted
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !game.world.player.noticed_storage_seal,
+            "quoted press is dialog, not the panel action, got {quote_text}"
+        );
+        assert!(
+            quote_text.contains("Sally") || quote_text.contains('🍺'),
+            "quoted line should be spoken, got {quote_text}"
         );
     }
 

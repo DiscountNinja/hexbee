@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Creature size bands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CreatureSize {
     Tiny,
@@ -77,11 +79,43 @@ impl BodyPlan {
             parts: vec![
                 part("head", "head", true, Some("brain"), false, false, false),
                 part("neck", "neck", true, None, false, false, false),
-                part("upper_torso", "upper torso", true, Some("heart"), false, false, false),
-                part("lower_torso", "lower torso", false, None, false, false, false),
-                part("dominant_arm", "dominant arm", false, None, true, false, false),
+                part(
+                    "upper_torso",
+                    "upper torso",
+                    true,
+                    Some("heart"),
+                    false,
+                    false,
+                    false,
+                ),
+                part(
+                    "lower_torso",
+                    "lower torso",
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                ),
+                part(
+                    "dominant_arm",
+                    "dominant arm",
+                    false,
+                    None,
+                    true,
+                    false,
+                    false,
+                ),
                 part("off_arm", "off arm", false, None, true, false, false),
-                part("dominant_hand", "dominant hand", false, None, false, true, false),
+                part(
+                    "dominant_hand",
+                    "dominant hand",
+                    false,
+                    None,
+                    false,
+                    true,
+                    false,
+                ),
                 part("off_hand", "off hand", false, None, false, true, false),
                 part("leg", "leg", false, None, false, false, true),
                 part("foot", "foot", false, None, false, false, true),

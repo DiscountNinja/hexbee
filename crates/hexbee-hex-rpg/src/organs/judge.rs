@@ -15,9 +15,7 @@ impl JudgeOrgan {
         npc_summary: &str,
     ) -> CompetencyScore {
         match llm {
-            Some(client) => {
-                score_competency(client, player_text, context, npc_summary).await
-            }
+            Some(client) => score_competency(client, player_text, context, npc_summary).await,
             None => heuristic_competency(player_text, context),
         }
     }

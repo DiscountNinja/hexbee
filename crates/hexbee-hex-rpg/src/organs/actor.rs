@@ -8,10 +8,7 @@ pub use crate::organs::dialogue::{generate_npc_line, DialogueRequest, DialogueRe
 pub struct ActorOrgan;
 
 impl ActorOrgan {
-    pub async fn speak(
-        llm: Option<&dyn LlmClient>,
-        req: &DialogueRequest,
-    ) -> DialogueResponse {
+    pub async fn speak(llm: Option<&dyn LlmClient>, req: &DialogueRequest) -> DialogueResponse {
         match llm {
             Some(client) => generate_npc_line(client, req).await,
             None => DialogueResponse {

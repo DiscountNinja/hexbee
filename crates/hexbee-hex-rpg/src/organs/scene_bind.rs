@@ -149,6 +149,7 @@ pub fn interests_at(world: &WorldState, soft: &hexbee_store::SoftSave) -> Vec<So
 }
 
 /// LLM SceneBind — action + target id from the closed candidate list.
+/// Uses [`LlmClient::dialog`] so path and target choice share the larger model.
 pub async fn scene_bind_classify(
     llm: &dyn LlmClient,
     player_line: &str,
@@ -173,7 +174,7 @@ Do not decide success, DC, loot, or dialogue.";
         .collect::<Vec<_>>()
         .join("\n");
     let user = format!("Candidates:\n{list}\n\nPlayer: {player_line}");
-    complete_json_with_retry(llm, system, &user, DEFAULT_JSON_ATTEMPTS, |raw| {
+    complete_json_with_retry(llm.dialog(), system, &user, DEFAULT_JSON_ATTEMPTS, |raw| {
         accept_scene_bind(raw, candidates, interests, player_line)
     })
     .await
@@ -199,7 +200,12 @@ fn accept_scene_bind(
         target,
         confidence,
     };
-    Some(reconcile_scene_bind(bind, player_line, candidates, interests))
+    Some(reconcile_scene_bind(
+        bind,
+        player_line,
+        candidates,
+        interests,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -230,9 +236,10 @@ fn normalize_target(
         return Some(Some(s));
     }
     // Allow label substring match → canonical id (model sometimes echoes the epithet).
-    if let Some(c) = candidates.iter().find(|c| {
-        c.label.to_lowercase().contains(&s) || s.contains(&c.id)
-    }) {
+    if let Some(c) = candidates
+        .iter()
+        .find(|c| c.label.to_lowercase().contains(&s) || s.contains(&c.id))
+    {
         return Some(Some(c.id.clone()));
     }
     None
@@ -240,10 +247,10 @@ fn normalize_target(
 
 const SUBJECT_SKIP: &[&str] = &[
     "are", "there", "any", "the", "this", "that", "around", "here", "what", "who", "look",
-    "examine", "inspect", "talk", "speak", "with", "about", "please", "some", "does", "have",
-    "at", "is", "a", "an", "to", "for", "watch", "i", "in", "on", "of", "from", "into",
-    "anyone", "anybody", "say", "tell", "ask", "hey", "hello", "her", "him", "his", "she",
-    "they", "them", "their", "you", "your", "and", "or", "got", "get", "moment", "second",
+    "examine", "inspect", "talk", "speak", "with", "about", "please", "some", "does", "have", "at",
+    "is", "a", "an", "to", "for", "watch", "i", "in", "on", "of", "from", "into", "anyone",
+    "anybody", "say", "tell", "ask", "hey", "hello", "her", "him", "his", "she", "they", "them",
+    "their", "you", "your", "and", "or", "got", "get", "moment", "second",
 ];
 
 /// Program-owned subject id from the closed scene list — independent of action.
@@ -369,10 +376,7 @@ pub fn scene_bind_heuristic(
         SceneAction::Ask
     } else if is_speech_address(&lower) {
         SceneAction::Talk
-    } else if lower.starts_with("who ")
-        || lower.starts_with("what ")
-        || lower.contains('?')
-    {
+    } else if lower.starts_with("who ") || lower.starts_with("what ") || lower.contains('?') {
         SceneAction::Ask
     } else if act_verb_cue(&lower) {
         SceneAction::Act
@@ -431,12 +435,7 @@ fn is_speech_address(lower: &str) -> bool {
 }
 
 fn act_verb_cue(lower: &str) -> bool {
-    [
-        "shove", "push", "force", "break", "lift", "climb", "grab", "open", "pry", "smash",
-        "pull", "kick", "hit", "strike", "throw", "drag", "move", "try to", "i try",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
+    crate::rules::is_action_verb_line(lower)
 }
 
 /// Classify with LLM when present, else heuristic.
@@ -540,12 +539,8 @@ mod tests {
     #[test]
     fn heuristic_talk_question_stays_talk() {
         let (cands, interests) = hall_candidates();
-        let r = scene_bind_heuristic(
-            "say to groll: please talk to me?",
-            &cands,
-            &interests,
-        )
-        .unwrap();
+        let r =
+            scene_bind_heuristic("say to groll: please talk to me?", &cands, &interests).unwrap();
         assert_eq!(r.action, SceneAction::Talk);
         assert_eq!(r.target.as_deref(), Some("groll"));
     }
@@ -561,8 +556,7 @@ mod tests {
     #[test]
     fn heuristic_presence_ask_still_ask() {
         let (cands, interests) = hall_candidates();
-        let r = scene_bind_heuristic("are there any kitties around?", &cands, &interests)
-            .unwrap();
+        let r = scene_bind_heuristic("are there any kitties around?", &cands, &interests).unwrap();
         assert_eq!(r.action, SceneAction::Ask);
     }
 
@@ -618,5 +612,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.target.as_deref(), Some("kitty"));
+    }
+
+    #[tokio::test]
+    async fn scene_bind_classify_uses_the_dialog_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use hexbee_provider::{BoxFuture, LlmClient, LlmResult, LlmStatus};
+
+        struct Peer {
+            hits: Arc<AtomicUsize>,
+        }
+
+        struct Split {
+            classify_hits: Arc<AtomicUsize>,
+            peer: Peer,
+        }
+
+        impl LlmClient for Peer {
+            fn complete<'a>(
+                &'a self,
+                _system: &'a str,
+                _user: &'a str,
+            ) -> BoxFuture<'a, LlmResult<String>> {
+                Box::pin(async move {
+                    self.hits.fetch_add(1, Ordering::SeqCst);
+                    Ok(r#"{"action":"act","target":null,"confidence":0.9}"#.to_string())
+                })
+            }
+
+            fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
+                self
+            }
+
+            fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
+                Box::pin(async {
+                    LlmStatus::Offline {
+                        detail: "unused".into(),
+                    }
+                })
+            }
+        }
+
+        impl LlmClient for Split {
+            fn complete<'a>(
+                &'a self,
+                _system: &'a str,
+                _user: &'a str,
+            ) -> BoxFuture<'a, LlmResult<String>> {
+                Box::pin(async move {
+                    self.classify_hits.fetch_add(1, Ordering::SeqCst);
+                    Ok(r#"{"action":"talk","target":"sally","confidence":0.9}"#.to_string())
+                })
+            }
+
+            fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
+                &self.peer
+            }
+
+            fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
+                Box::pin(async {
+                    LlmStatus::Offline {
+                        detail: "unused".into(),
+                    }
+                })
+            }
+        }
+
+        let classify_hits = Arc::new(AtomicUsize::new(0));
+        let dialog_hits = Arc::new(AtomicUsize::new(0));
+        let client = Split {
+            classify_hits: classify_hits.clone(),
+            peer: Peer {
+                hits: dialog_hits.clone(),
+            },
+        };
+        let (candidates, interests) = hall_candidates();
+        let bound = scene_bind_classify(&client, "press the panel", &candidates, &interests)
+            .await
+            .expect("dialog model reply");
+        assert_eq!(bound.action, SceneAction::Act);
+        assert_eq!(dialog_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(classify_hits.load(Ordering::SeqCst), 0);
     }
 }

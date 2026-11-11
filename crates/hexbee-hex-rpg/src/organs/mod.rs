@@ -25,8 +25,8 @@ pub use dialogue::{
     ActionNarrationRequest, DialogueRequest, PlayerSpeechRequest, SceneRequest,
     SceneTransitionRequest,
 };
-pub mod competency;
 pub mod cast;
+pub mod competency;
 pub use cast::{
     authored_player_speech, finalize_npc_line_with_prior, format_narrator_line, format_npc_display,
     format_player_display, generate_ambient_cast, npc_display_icon, parse_staged_line,

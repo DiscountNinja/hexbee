@@ -492,8 +492,7 @@ mod tests {
         inv.ensure(&g);
         let mut dist = SceneDistances::default();
         let mut log = RoundLog::default();
-        let h = resolve_ward(&g, &mut inv, &mut dist, "pc", "doorway", 1, false, &mut log)
-            .unwrap();
+        let h = resolve_ward(&g, &mut inv, &mut dist, "pc", "doorway", 1, false, &mut log).unwrap();
         assert_eq!(h.hazard, WardHazard::Stab);
         assert!(h.remaining_turns > 0);
     }
@@ -508,7 +507,13 @@ mod tests {
         inv.ensure(&g);
         let mut sheet = InjurySheet::default();
         sheet.apply_wound(
-            make_wound("w1", "arm", DamageMechanism::Cut, WoundSeverity::Moderate, false),
+            make_wound(
+                "w1",
+                "arm",
+                DamageMechanism::Cut,
+                WoundSeverity::Moderate,
+                false,
+            ),
             99,
         );
         let mut log = RoundLog::default();

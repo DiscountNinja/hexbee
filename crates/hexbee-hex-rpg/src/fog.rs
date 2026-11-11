@@ -20,11 +20,7 @@ pub fn needs_fog_gate(
 }
 
 /// Convenience over world seat map + table mode.
-pub fn needs_fog_gate_world(
-    world: &WorldState,
-    prev_actor: &str,
-    next_actor: &str,
-) -> bool {
+pub fn needs_fog_gate_world(world: &WorldState, prev_actor: &str, next_actor: &str) -> bool {
     let prev_scene = world.seat_scene(prev_actor);
     let next_scene = world.seat_scene(next_actor);
     needs_fog_gate(

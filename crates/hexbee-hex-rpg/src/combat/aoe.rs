@@ -181,9 +181,7 @@ pub fn resolve_gear_combat<R: Rng>(
     }
 
     if let Some(desc) = &gear.combat_description {
-        log.push(CombatEvent::Flavor {
-            text: desc.clone(),
-        });
+        log.push(CombatEvent::Flavor { text: desc.clone() });
     }
 
     let stick = gear.sticks();
@@ -453,6 +451,9 @@ mod tests {
             .filter(|e| matches!(e, CombatEvent::Attack { .. }))
             .count();
         // 2 targets × 2 location rolls = up to 4 attack events
-        assert!(attacks >= 2, "aoe should roll multiple attacks, got {attacks}");
+        assert!(
+            attacks >= 2,
+            "aoe should roll multiple attacks, got {attacks}"
+        );
     }
 }

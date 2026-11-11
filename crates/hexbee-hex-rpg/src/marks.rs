@@ -78,8 +78,7 @@ pub fn react_at(
                 continue;
             }
             // Optional perception-ish roll for investigate/alarm (DC 10).
-            let notice = matches!(rule.then, ReactionThen::Ignore)
-                || rng.gen_range(1..=20) >= 8;
+            let notice = matches!(rule.then, ReactionThen::Ignore) || rng.gen_range(1..=20) >= 8;
             if !notice {
                 continue;
             }
@@ -123,7 +122,19 @@ mod tests {
         world.sally.scene = Location::MainHall;
         world.add_mark(Location::MainHall, "body");
         let mut rng = StdRng::seed_from_u64(2);
-        let alarm = react_at(&mut world, Location::MainHall, &tavern_reactions(), &mut rng);
-        assert!(alarm || world.sally.stance.alarm || world.marks_at(Location::MainHall).iter().any(|m| m == "alarm"));
+        let alarm = react_at(
+            &mut world,
+            Location::MainHall,
+            &tavern_reactions(),
+            &mut rng,
+        );
+        assert!(
+            alarm
+                || world.sally.stance.alarm
+                || world
+                    .marks_at(Location::MainHall)
+                    .iter()
+                    .any(|m| m == "alarm")
+        );
     }
 }

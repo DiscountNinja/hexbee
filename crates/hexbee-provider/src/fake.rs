@@ -48,6 +48,10 @@ impl LlmClient for FakeLlm {
         self
     }
 
+    fn model_id(&self) -> &str {
+        "fake"
+    }
+
     fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
         Box::pin(async move {
             LlmStatus::Online {

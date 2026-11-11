@@ -32,7 +32,9 @@ pub fn classify_cast(raw: &str, catalog: &GearCatalog) -> Option<CastDraft> {
 fn extract_targets(raw: &str) -> Vec<String> {
     let lower = raw.to_lowercase();
     let mut out = Vec::new();
-    for name in ["dewr", "groll", "dremis", "sally", "goblin", "doorway", "pc"] {
+    for name in [
+        "dewr", "groll", "dremis", "sally", "goblin", "doorway", "pc",
+    ] {
         if lower.contains(name) {
             out.push(name.into());
         }
@@ -151,7 +153,10 @@ mod tests {
 
     fn cat() -> GearCatalog {
         GearCatalog {
-            by_id: builtin_gear().into_iter().map(|g| (g.id.clone(), g)).collect(),
+            by_id: builtin_gear()
+                .into_iter()
+                .map(|g| (g.id.clone(), g))
+                .collect(),
         }
     }
 

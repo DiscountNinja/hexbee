@@ -11,14 +11,20 @@ use crate::state::WorldState;
 /// Why we need to ask before touching the store or rolling a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClarifyNeed {
-    KernelWordInSpeech { word: String },
+    KernelWordInSpeech {
+        word: String,
+    },
     FlavorVsSocial {
         target_label: String,
         action_hint: String,
         targets: Vec<String>,
     },
-    TiedTopics { labels: Vec<String> },
-    SocialNoTopic { verb_label: String },
+    TiedTopics {
+        labels: Vec<String>,
+    },
+    SocialNoTopic {
+        verb_label: String,
+    },
     LowConfidence {
         summary: String,
         action_hint: Option<String>,
@@ -28,13 +34,19 @@ pub enum ClarifyNeed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClarifyResolution {
-    KernelHint { word: String },
+    KernelHint {
+        word: String,
+    },
     TalkSocial {
         action_hint: String,
         targets: Vec<String>,
     },
-    TalkFlavor { targets: Vec<String> },
-    TopicChoice { targets: Vec<String> },
+    TalkFlavor {
+        targets: Vec<String>,
+    },
+    TopicChoice {
+        targets: Vec<String>,
+    },
     YieldFlavor,
 }
 
@@ -58,8 +70,8 @@ pub struct PendingClarify {
 }
 
 const KERNEL_WORDS: &[&str] = &[
-    "help", "options", "save", "load", "quit", "exit", "reset", "restart", "actor", "next",
-    "undo", "reprompt", "approve", "deny", "grants", "locks", "goal", "metrics", "stats", "dict",
+    "help", "options", "save", "load", "quit", "exit", "reset", "restart", "actor", "next", "undo",
+    "reprompt", "approve", "deny", "grants", "locks", "goal", "metrics", "stats", "dict",
 ];
 
 const CONFIDENCE_THRESHOLD: f32 = 0.6;
@@ -164,20 +176,14 @@ pub fn purpose_is_dangerous(purpose: &PurposeResult) -> bool {
 fn is_social_check_hint(hint: &str) -> bool {
     matches!(
         hint,
-        "challenge_dewr"
-            | "call_out_scam"
-            | "charm_sally"
-            | "persuade_groll"
-            | "impress_dremis"
+        "challenge_dewr" | "call_out_scam" | "charm_sally" | "persuade_groll" | "impress_dremis"
     )
 }
 
 pub fn prompt_for(need: ClarifyNeed, world: &WorldState) -> ClarifyPrompt {
     match need {
         ClarifyNeed::KernelWordInSpeech { word } => ClarifyPrompt {
-            question: format!(
-                "Did you mean the `{word}` command, or say \"{word}\" in character?"
-            ),
+            question: format!("Did you mean the `{word}` command, or say \"{word}\" in character?"),
             options: vec![
                 ClarifyOption {
                     number: 1,
@@ -412,10 +418,7 @@ pub fn tied_topic_labels(topics: &[(String, LexiconKind)]) -> Vec<String> {
     topics
         .iter()
         .map(|(id, kind)| match kind {
-            LexiconKind::Actor => id
-                .strip_prefix("actor.")
-                .unwrap_or(id.as_str())
-                .to_string(),
+            LexiconKind::Actor => id.strip_prefix("actor.").unwrap_or(id.as_str()).to_string(),
             LexiconKind::Secret => id
                 .strip_prefix("secret.")
                 .unwrap_or(id.as_str())

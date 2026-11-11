@@ -10,6 +10,8 @@ pub enum TurnMode {
     Talk,
     Act,
     Query,
+    /// Look at or examine something present.
+    Observe,
     Ambiguous,
 }
 
@@ -19,6 +21,7 @@ impl TurnMode {
             "talk" | "speech" | "chat" => Some(Self::Talk),
             "act" | "action" | "attack" => Some(Self::Act),
             "query" => Some(Self::Query),
+            "observe" | "look" => Some(Self::Observe),
             "ambiguous" => Some(Self::Ambiguous),
             _ => None,
         }
@@ -29,6 +32,7 @@ impl TurnMode {
             Self::Talk => "talk",
             Self::Act => "act",
             Self::Query => "query",
+            Self::Observe => "observe",
             Self::Ambiguous => "ambiguous",
         }
     }
@@ -41,6 +45,25 @@ pub struct RuleHit {
     pub summary: Option<String>,
     pub action_hint: Option<String>,
     pub social_act: bool,
+}
+
+/// Player markup on the raw line, before normalize strips it.
+/// Quotes force dialog. An asterisk with no quote forces an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMark {
+    Dialog,
+    Action,
+}
+
+pub fn player_path_mark(raw: &str) -> Option<PathMark> {
+    let quoted = raw.contains('"') || raw.contains('“') || raw.contains('”');
+    if quoted {
+        return Some(PathMark::Dialog);
+    }
+    if raw.contains('*') {
+        return Some(PathMark::Action);
+    }
+    None
 }
 
 /// Match cheap deterministic patterns on **already normalized** text.
@@ -87,7 +110,8 @@ pub fn match_rules_normalized(lower: &str) -> Option<RuleHit> {
         || lower.contains("look for")
         || lower.contains("search for")
         || (lower.starts_with("look ") && !lower.contains("at me"))
-        || (lower.starts_with("observe ") && !crate::slang::mentions_npc(lower, "sally")
+        || (lower.starts_with("observe ")
+            && !crate::slang::mentions_npc(lower, "sally")
             && !crate::slang::mentions_npc(lower, "groll")
             && !crate::slang::mentions_npc(lower, "dewr")
             && !crate::slang::mentions_npc(lower, "goblin"))
@@ -157,6 +181,11 @@ pub fn match_rules_normalized(lower: &str) -> Option<RuleHit> {
             action_hint: Some("fight".into()),
             social_act: false,
         });
+    }
+
+    // Physical verbs are actions. Do not let Purpose call them talk.
+    if is_action_verb_line(&lower) {
+        return Some(act("manipulate", false));
     }
 
     // Social pressure → Talk (skill roll decided in social.rs, not Purpose LLM).
@@ -307,8 +336,7 @@ fn is_query(lower: &str) -> bool {
 }
 
 fn word_in_text(hay: &str, word: &str) -> bool {
-    hay.split(|c: char| !c.is_alphanumeric())
-        .any(|w| w == word)
+    hay.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
 }
 
 /// Physical attempt to slip past a blocker into the tavern (Stealth check).
@@ -462,35 +490,152 @@ pub fn is_talk_routing_line(lower: &str) -> bool {
     is_npc_addressed_social(lower)
 }
 
-fn social_pressure_hint(lower: &str) -> Option<&'static str> {
-    if lower.contains("intimidate")
+/// Closed physical verbs. A line that leads with speech stays talk ("ask her to open the door").
+const ACTION_VERBS: &[&str] = &[
+    "press", "push", "pull", "pry", "poke", "shove", "knock", "tap", "lean", "grab", "grasp",
+    "grip", "lift", "raise", "drag", "haul", "open", "close", "shut", "twist", "crank", "flip",
+    "kick", "smash", "break", "force", "jam", "climb", "crawl", "touch", "trace", "rap", "bang",
+    "slam", "yank", "tug", "jiggle", "rattle", "shake", "slide", "wedge", "lever",
+];
+
+/// True when the line uses a physical action verb and is not speech addressed to someone.
+pub fn is_action_verb_line(lower: &str) -> bool {
+    if speech_led(lower) {
+        return false;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(is_action_verb_token)
+}
+
+fn is_action_verb_token(word: &str) -> bool {
+    ACTION_VERBS.iter().any(|verb| {
+        word == *verb
+            || word == &format!("{verb}s")
+            || word == &format!("{verb}ed")
+            || word == &format!("{verb}d")
+            || word == &format!("{verb}ing")
+    })
+}
+
+fn speech_led(lower: &str) -> bool {
+    lower.contains("talk to")
+        || lower.contains("speak to")
+        || lower.contains("speak with")
+        || lower.contains("say to")
+        || lower.contains("tell ")
+        || lower.starts_with("ask ")
+        || lower.contains(" ask ")
+}
+
+/// Back-compat name: any physical action verb, not a tavern prop list.
+pub fn is_hands_on_object(lower: &str) -> bool {
+    is_action_verb_line(lower)
+}
+
+/// Entity-bound catalog id, if this hint belongs to one character.
+pub fn catalog_hint_owner(hint: &str) -> Option<&'static str> {
+    match hint {
+        "challenge_dewr" | "call_out_scam" | "pay_scam" => Some("dewr"),
+        "charm_sally" | "tip_sally" => Some("sally"),
+        "persuade_groll" => Some("groll"),
+        "impress_dremis" => Some("dremis"),
+        _ => None,
+    }
+}
+
+fn names_owner(lower: &str, owner: &str) -> bool {
+    match owner {
+        "dewr" => {
+            crate::slang::mentions_npc(lower, "goblin")
+                || lower.contains("dewr")
+                || lower.contains("gobbo")
+        }
+        "sally" => lower.contains("sally"),
+        "groll" => lower.contains("groll") || lower.contains("cloak"),
+        "dremis" => lower.contains("dremis"),
+        _ => false,
+    }
+}
+
+fn subject_is_owner(subject: &str, owner: &str) -> bool {
+    let subject = subject.trim().to_lowercase();
+    match owner {
+        "dewr" => matches!(subject.as_str(), "dewr" | "goblin" | "gobbo"),
+        "groll" => matches!(subject.as_str(), "groll" | "cloak" | "cloaked"),
+        other => subject == other,
+    }
+}
+
+fn names_other_quest_npc(lower: &str, owner: &str) -> bool {
+    ["dewr", "sally", "groll", "dremis"]
+        .into_iter()
+        .filter(|id| *id != owner)
+        .any(|id| names_owner(lower, id))
+}
+
+/// An entity-bound hint is kept when its owner is the subject.
+/// A named other person does not inherit it. Unnamed lines keep scene-default hints such as pay.
+pub fn hint_subject_ok(hint: &str, targets: &[String], line: &str) -> bool {
+    let Some(owner) = catalog_hint_owner(hint) else {
+        return true;
+    };
+    let lower = crate::slang::normalize(line);
+    let owner_named =
+        names_owner(&lower, owner) || targets.iter().any(|t| subject_is_owner(t, owner));
+    let other_named = names_other_quest_npc(&lower, owner)
+        || targets
+            .iter()
+            .any(|t| catalog_hint_owner_from_subject(t).is_some_and(|id| id != owner));
+    if other_named && !owner_named {
+        return false;
+    }
+    true
+}
+
+fn catalog_hint_owner_from_subject(subject: &str) -> Option<&'static str> {
+    let subject = subject.trim().to_lowercase();
+    match subject.as_str() {
+        "dewr" | "goblin" | "gobbo" => Some("dewr"),
+        "sally" => Some("sally"),
+        "groll" | "cloak" | "cloaked" => Some("groll"),
+        "dremis" => Some("dremis"),
+        _ => None,
+    }
+}
+
+pub fn social_pressure_hint(lower: &str) -> Option<&'static str> {
+    let door_pressure = lower.contains("intimidate")
         || lower.contains("threaten")
         || lower.contains("creep out")
         || lower.contains("step aside")
         || lower.contains("move aside")
         || lower.contains("or else")
-        || (lower.contains("draw") && lower.contains("knife") && !lower.contains("attack"))
-    {
+        || (lower.contains("draw") && lower.contains("knife") && !lower.contains("attack"));
+    if door_pressure {
+        // A named other person does not inherit Dewr's challenge. Unnamed door pressure still does.
+        if names_other_quest_npc(lower, "dewr") && !names_owner(lower, "dewr") {
+            return None;
+        }
         return Some("challenge_dewr");
     }
-    if (lower.contains("not pay")
+    let scam_verb = lower.contains("not pay")
         || lower.contains("won't pay")
         || lower.contains("wont pay")
         || lower.contains("refuse")
         || lower.contains("scam")
         || lower.contains("call out")
-        || lower.contains("call-out"))
-        && (crate::slang::mentions_npc(lower, "goblin")
-            || lower.contains("dewr")
-            || lower.contains("tax")
-            || lower.contains("toll")
-            || lower.contains("door")
-            || lower.contains("scam"))
-    {
+        || lower.contains("call-out");
+    let scam_is_dewr = names_owner(lower, "dewr")
+        || lower.contains("tax")
+        || lower.contains("toll")
+        || lower.contains("door");
+    let other_named = names_other_quest_npc(lower, "dewr") && !names_owner(lower, "dewr");
+    if scam_verb && scam_is_dewr && !other_named {
         return Some("call_out_scam");
     }
-    if lower.contains("persuade") || lower.contains("convince") || lower.contains("talk into")
-    {
+    if lower.contains("persuade") || lower.contains("convince") || lower.contains("talk into") {
         if lower.contains("sally") {
             return Some("charm_sally");
         }
@@ -500,7 +645,7 @@ fn social_pressure_hint(lower: &str) -> Option<&'static str> {
         if lower.contains("dremis") || lower.contains("impress") {
             return Some("impress_dremis");
         }
-        return Some("challenge_dewr");
+        return None;
     }
     if lower.contains("impress") {
         return Some("impress_dremis");
@@ -525,6 +670,41 @@ pub fn extract_npc_targets(lower: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn press_panel_is_act_not_talk() {
+        let h = match_rules("I press on the panel on the wall.").unwrap();
+        assert_eq!(h.mode, TurnMode::Act);
+        assert_eq!(h.action_hint.as_deref(), Some("manipulate"));
+    }
+
+    #[test]
+    fn star_forces_action_and_quotes_force_dialog() {
+        assert_eq!(
+            player_path_mark("*press the panel*"),
+            Some(PathMark::Action)
+        );
+        assert_eq!(
+            player_path_mark("\"I press the panel\""),
+            Some(PathMark::Dialog)
+        );
+        assert_eq!(
+            player_path_mark("*smirks* \"hello\""),
+            Some(PathMark::Dialog)
+        );
+        assert_eq!(player_path_mark("I press the panel"), None);
+    }
+
+    #[test]
+    fn yank_crate_is_act_and_ask_to_open_stays_talk() {
+        let yank = match_rules("I yank the crate.").unwrap();
+        assert_eq!(yank.mode, TurnMode::Act);
+        let asked = match_rules("ask Sally to open the door").unwrap();
+        assert_eq!(asked.mode, TurnMode::Talk);
+        let aside = match_rules("Move aside before you get hurt.").unwrap();
+        assert_eq!(aside.mode, TurnMode::Talk);
+        assert_eq!(aside.action_hint.as_deref(), Some("challenge_dewr"));
+    }
 
     #[test]
     fn pet_is_act_after_lexicon_normalize() {
@@ -619,6 +799,35 @@ mod tests {
     }
 
     #[test]
+    fn groll_scam_line_does_not_inherit_dewrs_callout() {
+        let h = match_rules("tell Groll his fee is a scam").unwrap();
+        assert_eq!(h.mode, TurnMode::Talk);
+        assert_ne!(h.action_hint.as_deref(), Some("call_out_scam"));
+        assert_ne!(h.action_hint.as_deref(), Some("challenge_dewr"));
+    }
+
+    fn intimidate_groll_is_not_dewrs_challenge() {
+        assert_ne!(
+            social_pressure_hint("intimidate groll"),
+            Some("challenge_dewr")
+        );
+    }
+
+    fn challenge_hint_rejected_when_subject_is_groll() {
+        assert!(!hint_subject_ok(
+            "challenge_dewr",
+            &["groll".into()],
+            "tell Groll his fee is a scam"
+        ));
+        assert!(hint_subject_ok(
+            "challenge_dewr",
+            &["dewr".into()],
+            "intimidate the goblin"
+        ));
+        assert!(hint_subject_ok("pay_scam", &[], "pay"));
+        assert!(hint_subject_ok("manipulate", &[], "press the panel"));
+    }
+
     fn look_around_observe_is_look_act() {
         let h = match_rules("Look around, observe the room.").unwrap();
         assert_eq!(h.mode, TurnMode::Act);

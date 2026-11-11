@@ -25,10 +25,7 @@ impl BindReason {
 }
 
 /// First quest NPC mentioned in a normalized line (tokens + soft-interest epithets).
-pub fn bind_npc_mention(
-    lower: &str,
-    interests: &[SoftInterest],
-) -> Option<(NpcId, BindReason)> {
+pub fn bind_npc_mention(lower: &str, interests: &[SoftInterest]) -> Option<(NpcId, BindReason)> {
     let lower = lower.trim().to_lowercase();
     if lower.is_empty() {
         return None;
@@ -94,10 +91,7 @@ fn match_character_interest<'a>(
         for end in (start + 1..=content.len()).rev() {
             let phrase = content[start..end].join(" ");
             if let Some(i) = soft_play::find_interest_in(interests, &phrase) {
-                if matches!(
-                    i.kind,
-                    hexbee_store::SoftInterestKind::Character
-                ) {
+                if matches!(i.kind, hexbee_store::SoftInterestKind::Character) {
                     return Some(i);
                 }
             }

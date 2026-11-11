@@ -23,8 +23,7 @@ impl TavernHex {
             &campaign.state.runtime,
         ));
         game.world.ensure_presence();
-        game.world
-            .set_acting_seat_scene("pc", game.world.location);
+        game.world.set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
         Self {
             game,
@@ -49,8 +48,7 @@ impl TavernHex {
             &campaign.state.runtime,
         ));
         game.world.ensure_presence();
-        game.world
-            .set_acting_seat_scene("pc", game.world.location);
+        game.world.set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
         self.game = game;
         self.intro_shown = false;
@@ -183,8 +181,7 @@ impl HexModule for TavernHex {
                         SceneEnd::Death => "death",
                         SceneEnd::BadEnding => "bad_ending",
                     };
-                    ctx.campaign.state.runtime["ending"] =
-                        serde_json::Value::String(ending.into());
+                    ctx.campaign.state.runtime["ending"] = serde_json::Value::String(ending.into());
                 }
             }
         }
@@ -271,9 +268,11 @@ impl HexModule for TavernHex {
         if tokio::runtime::Handle::try_current().is_ok() {
             return tokio::task::block_in_place(|| {
                 let from = self.game.turn_start_location;
-                tokio::runtime::Handle::current().block_on(
-                    self.game.describe_scene_change(llm, player_line, from),
-                )
+                tokio::runtime::Handle::current().block_on(self.game.describe_scene_change(
+                    llm,
+                    player_line,
+                    from,
+                ))
             });
         }
         Vec::new()
@@ -302,8 +301,7 @@ impl HexModule for TavernHex {
         llm: Option<&dyn hexbee_provider::LlmClient>,
         player_line: Option<&str>,
     ) -> String {
-        self.scene_change_lines(llm, player_line)
-            .join("\n")
+        self.scene_change_lines(llm, player_line).join("\n")
     }
 
     /// Seed ambient cast without LLM scene prose (Present roster is the roster).
@@ -314,8 +312,7 @@ impl HexModule for TavernHex {
     fn prepare_scene(&mut self, llm: Option<&dyn hexbee_provider::LlmClient>) {
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(self.game.prepare_scene(llm))
+                tokio::runtime::Handle::current().block_on(self.game.prepare_scene(llm))
             });
         }
     }
@@ -395,13 +392,8 @@ impl TavernHex {
         let seats = crate::rounds::seat_ids(ctx.campaign);
         let actor = ctx.actor_id.clone();
         let prev_actor = actor.clone();
-        let step = crate::rounds::finish_spent_seat(
-            &mut self.game,
-            &actor,
-            summary,
-            &seats,
-            ctx.llm,
-        );
+        let step =
+            crate::rounds::finish_spent_seat(&mut self.game, &actor, summary, &seats, ctx.llm);
         if step.skipped {
             return TableAdvance {
                 skipped: true,
@@ -428,11 +420,7 @@ impl TavernHex {
             if fog_gate {
                 lines.push(format!("⏸ {}", crate::fog::fog_gate_prompt()));
             }
-            let label = actor_label(
-                ctx.campaign,
-                &next,
-                self.game.player_display_name(),
-            );
+            let label = actor_label(ctx.campaign, &next, self.game.player_display_name());
             lines.push(format!("🎭 Now playing as {label}."));
             patches.push(hexbee_store::StorePatch::set_str(
                 "state.current_actor",

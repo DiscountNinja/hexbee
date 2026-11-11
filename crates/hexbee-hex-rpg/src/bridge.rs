@@ -54,7 +54,8 @@ pub fn patches_from_world(_old: &WorldState, new: &WorldState) -> Vec<StorePatch
 }
 
 pub fn default_world_from_campaign(campaign: &Campaign) -> WorldState {
-    if campaign.state.runtime.is_object() && !campaign.state.runtime.as_object().unwrap().is_empty() {
+    if campaign.state.runtime.is_object() && !campaign.state.runtime.as_object().unwrap().is_empty()
+    {
         let mut world = sync_campaign_to_world(campaign);
         if is_default_player_name(&world.player.name) {
             if let Some(pc) = campaign.actors.get("pc") {

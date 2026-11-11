@@ -208,18 +208,27 @@ impl SecretsCatalog {
             return !self.eval_condition(rest, world, focus, secret_id);
         }
         if let Some((lhs, rhs)) = when.split_once(">=") {
-            return self.eval_numeric(lhs, world, focus, secret_id) >= rhs.trim().parse().unwrap_or(0);
+            return self.eval_numeric(lhs, world, focus, secret_id)
+                >= rhs.trim().parse().unwrap_or(0);
         }
         if let Some((lhs, rhs)) = when.split_once('<') {
-            return self.eval_numeric(lhs, world, focus, secret_id) < rhs.trim().parse().unwrap_or(0);
+            return self.eval_numeric(lhs, world, focus, secret_id)
+                < rhs.trim().parse().unwrap_or(0);
         }
         if let Some((lhs, rhs)) = when.split_once('>') {
-            return self.eval_numeric(lhs, world, focus, secret_id) > rhs.trim().parse().unwrap_or(0);
+            return self.eval_numeric(lhs, world, focus, secret_id)
+                > rhs.trim().parse().unwrap_or(0);
         }
         self.eval_bool(when, world, focus, secret_id)
     }
 
-    fn eval_bool(&self, path: &str, world: &WorldState, focus: &TalkFocus, secret_id: Option<&str>) -> bool {
+    fn eval_bool(
+        &self,
+        path: &str,
+        world: &WorldState,
+        focus: &TalkFocus,
+        secret_id: Option<&str>,
+    ) -> bool {
         match path {
             "player.has_password" => world.player.has_password,
             "player.has_amulet" => world.player.has_amulet,
@@ -344,7 +353,9 @@ mod tests {
         let cat = SecretsCatalog::bundled();
         let mut world = WorldState::default();
         world.player.sally_tip_discount = true;
-        let dc = cat.resolve_dc("sally_charm", &world, &TalkFocus::Quest(NpcId::Sally)).unwrap();
+        let dc = cat
+            .resolve_dc("sally_charm", &world, &TalkFocus::Quest(NpcId::Sally))
+            .unwrap();
         assert_eq!(dc, 10);
     }
 }

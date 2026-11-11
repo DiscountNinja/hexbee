@@ -37,8 +37,20 @@ impl CharacterCard {
     /// Dialog-facing card slice for Actor (~240 chars): voice, temper, likes/taboos.
     pub fn dialog_digest(&self) -> String {
         let temper = first_sentence(self.temperament.trim(), 80);
-        let likes = self.likes.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
-        let taboos = self.taboos.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        let likes = self
+            .likes
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let taboos = self
+            .taboos
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut s = format!(
             "{} | voice: {} | temper: {}",
             self.name,
@@ -241,6 +253,10 @@ mod tests {
         assert!(dig.contains("Sally"), "got {dig}");
         assert!(dig.contains("voice:"), "got {dig}");
         assert!(dig.contains("likes:") || dig.contains("tips"), "got {dig}");
-        assert!(dig.chars().count() <= 240, "got len {}", dig.chars().count());
+        assert!(
+            dig.chars().count() <= 240,
+            "got len {}",
+            dig.chars().count()
+        );
     }
 }

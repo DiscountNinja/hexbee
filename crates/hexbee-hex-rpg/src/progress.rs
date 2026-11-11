@@ -512,8 +512,10 @@ mod tests {
         }
         assert_eq!(c.specialty_bonus("weapon:pistol"), 1);
         // Destruction master must not create pistol specialty.
-        c.skill_ranks
-            .set_school(crate::combat::SpellSchool::Destruction, ProficiencyRank::Master);
+        c.skill_ranks.set_school(
+            crate::combat::SpellSchool::Destruction,
+            ProficiencyRank::Master,
+        );
         for _ in 0..uses_to_specialty() {
             c.grant_skill_use("school:destruction");
         }
@@ -534,10 +536,7 @@ mod tests {
     }
 
     fn tempfile_dir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "hexbee_career_test_{}",
-            std::process::id()
-        ));
+        let p = std::env::temp_dir().join(format!("hexbee_career_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p

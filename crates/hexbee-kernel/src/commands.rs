@@ -95,8 +95,10 @@ Deterministic commands (exact words — always handled by the kernel):
 Anything goes (in-world play):
   Say what you do in plain language. An interpreter maps your line into a
   fixed rules catalog — look around, talk, pay, fight, persuade, leave, and
-  so on. Wording can be inventive; inventing new mechanics cannot change the
-  dice, inventory, or endings. Rust decides outcomes; the model only narrates.
+  so on. Wrap an action in *asterisks* to force the action path. Put speech
+  in \"quotes\" to force dialog. Wording can be inventive; inventing new
+  mechanics cannot change the dice, inventory, or endings. Rust decides
+  outcomes; the model only narrates.
 
   Examples:
     I glare at the goblin and call out his door tax scam
@@ -115,7 +117,7 @@ pub fn handle_kernel_command(
     match cmd {
         KernelCommand::Help => CommandResult::Message(operator_help_text()),
         KernelCommand::Options => CommandResult::Message(format!(
-            "⚙️ Options\n  Provider: {} @ {}\n  Classify model: {}\n  Dialog model: {}\n  Current actor: {}\n  Scene: {}\n  Continue budget: {}\n  Table: in play type `table pve` or `table pvp` (antagonists fog every handoff)\n  Scenarios: shell `play rpg` → New / Continue / Load / Options\n  Parser: type `dict` during play for aliases the hex hears.\n  Runtime: alias add <word> <kind>.<id> (in play, existing ids only)",
+            "⚙️ Options\n  Provider: {} @ {}\n  Fast JSON model: {}\n  Narration and speech: {}\n  Current actor: {}\n  Scene: {}\n  Continue budget: {}\n  Table: in play type `table pve` or `table pvp` (antagonists fog every handoff)\n  Scenarios: shell `play rpg` → New / Continue / Load / Options\n  Parser: type `dict` during play for aliases the hex hears.\n  Runtime: alias add <word> <kind>.<id> (in play, existing ids only)",
             config.ollama_base_url,
             "openai-compatible",
             config.ollama_model,

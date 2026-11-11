@@ -160,7 +160,10 @@ mod tests {
     fn severity_bands() {
         assert_eq!(WoundSeverity::from_effective(1), WoundSeverity::Light);
         assert_eq!(WoundSeverity::from_effective(7), WoundSeverity::Deep);
-        assert_eq!(WoundSeverity::from_effective(15), WoundSeverity::Catastrophic);
+        assert_eq!(
+            WoundSeverity::from_effective(15),
+            WoundSeverity::Catastrophic
+        );
     }
 
     #[test]

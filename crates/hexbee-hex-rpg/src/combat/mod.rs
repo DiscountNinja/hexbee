@@ -31,10 +31,6 @@ pub use charges::InventoryCharges;
 pub use distance::{DistanceBand, MeleeRangeType, SceneDistances};
 pub use gear::{GearCatalog, SkillKey, SpellSchool};
 pub use infection::{DiseaseSheet, DiseaseTrack};
-pub use schools::{
-    passage_blocked, resolve_alteration, resolve_conjuration, resolve_healing, resolve_illusion,
-    resolve_ward, tick_hazards, tick_school_effects, SceneHazard, SchoolEffect, SkillRanks,
-};
 pub use initiative::{CombatPhase, InitiativeState};
 pub use injury::InjurySheet;
 pub use log::{CombatEvent, RoundLog};
@@ -45,6 +41,10 @@ pub use pipeline::{
 };
 pub use proficiency::ProficiencyRank;
 pub use resources::{ResourceConfig, ResourceSheet};
+pub use schools::{
+    passage_blocked, resolve_alteration, resolve_conjuration, resolve_healing, resolve_illusion,
+    resolve_ward, tick_hazards, tick_school_effects, SceneHazard, SchoolEffect, SkillRanks,
+};
 
 use rand::Rng;
 
@@ -90,9 +90,7 @@ impl Combatant {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.fighter.is_alive()
-            && !self.fighter.injuries.unconscious
-            && self.hp > 0
+        self.fighter.is_alive() && !self.fighter.injuries.unconscious && self.hp > 0
     }
 
     fn sync_hp(&mut self) {
@@ -127,15 +125,10 @@ pub fn resolve_attack<R: Rng>(
     defender.fighter = def_fighter;
     defender.sync_hp();
 
-    let hit = log.events.iter().any(|e| {
-        matches!(
-            e,
-            CombatEvent::Attack {
-                hit: true,
-                ..
-            }
-        )
-    });
+    let hit = log
+        .events
+        .iter()
+        .any(|e| matches!(e, CombatEvent::Attack { hit: true, .. }));
     let damage = if hit {
         attacker.weapon.profile().die / 2
     } else {

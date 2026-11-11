@@ -145,10 +145,7 @@ pub fn format_ability_report(result: &AbilityCheck) -> String {
     } else {
         "untrained".into()
     };
-    let skill = result
-        .skill
-        .map(|s| s.label())
-        .unwrap_or("ability");
+    let skill = result.skill.map(|s| s.label()).unwrap_or("ability");
     format!(
         "🎲 {skill} ({}) d20 {} + {} ({prof}) = {} vs DC {}\n→ {mark} {outcome}",
         result.ability.label(),

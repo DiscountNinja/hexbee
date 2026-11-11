@@ -134,9 +134,7 @@ pub fn apply_round_aftermath(world: &mut WorldState, foe_id: &str, log: &RoundLo
                 }
             }
             CombatEvent::Switch {
-                subject,
-                switch,
-                ..
+                subject, switch, ..
             } if switch == "dead" || switch == "unconscious" => {
                 let id = if subject == "You" || subject == &world.player.name {
                     "pc"
@@ -153,7 +151,10 @@ pub fn apply_round_aftermath(world: &mut WorldState, foe_id: &str, log: &RoundLo
     // Tick diseases on the player each combat round.
     for (id, survived) in world.player.diseases.tick_all() {
         if !survived {
-            world.player.injuries.set_death_switch(format!("disease:{id}"));
+            world
+                .player
+                .injuries
+                .set_death_switch(format!("disease:{id}"));
             world.player.hp = 0;
         }
     }
@@ -165,7 +166,9 @@ fn maybe_start_infection(sheet: &mut super::infection::DiseaseSheet, kind: &str)
     if sheet.tracks.iter().any(|t| t.id.contains(kind)) {
         return;
     }
-    sheet.tracks.push(DiseaseTrack::wound_infection(format!("{kind}_inf")));
+    sheet
+        .tracks
+        .push(DiseaseTrack::wound_infection(format!("{kind}_inf")));
 }
 
 pub fn try_silent_swing(
@@ -184,8 +187,7 @@ mod tests {
     #[test]
     fn player_fighter_copies_injuries() {
         let mut p = PlayerState::default();
-        p.injuries
-            .set_death_switch("test");
+        p.injuries.set_death_switch("test");
         let f = player_fighter(&p);
         assert!(f.injuries.is_dead());
     }

@@ -1,6 +1,6 @@
 //! Integration tests for persistence and capability gate.
 
-use hexbee_hex_rpg::{bundled_workspace_dir, sync_world_to_campaign, /* Location, */ TavernHex};
+use hexbee_hex_rpg::{bundled_workspace_dir, sync_world_to_campaign, /* Location, */ TavernHex,};
 use hexbee_kernel::{classify_line, CapabilityGate, /* GateDecision, */ IntentKind};
 use hexbee_store::{Campaign, HexConfig, StorePatch};
 
@@ -23,10 +23,7 @@ fn kill_reload_preserves_state() {
     let reloaded = Campaign::load(&dir).unwrap();
     let hex2 = TavernHex::new(&reloaded);
     assert_eq!(hex2.game.world.player.gold, 42);
-    assert_eq!(
-        hex2.game.world.location,
-        hexbee_hex_rpg::Location::MainHall
-    );
+    assert_eq!(hex2.game.world.location, hexbee_hex_rpg::Location::MainHall);
     assert_eq!(reloaded.state.current_scene, "main_hall");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -50,10 +47,7 @@ fn hot_seat_actor_in_transcript() {
 fn capability_gate_denies_stat_cheat() {
     let gate = CapabilityGate::new(HexConfig::default());
     let decision = gate.check_patches(&[StorePatch::set_i64("actors.pc.stats.might", 99)]);
-    assert!(matches!(
-        decision,
-        hexbee_kernel::GateDecision::Deny(_)
-    ));
+    assert!(matches!(decision, hexbee_kernel::GateDecision::Deny(_)));
 }
 
 #[test]

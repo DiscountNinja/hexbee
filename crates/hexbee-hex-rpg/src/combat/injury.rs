@@ -115,7 +115,10 @@ impl InjurySheet {
         }
         let bleeding = self.injuries.iter().filter(|w| w.bleed.is_some()).count();
         if bleeding > 0 {
-            return format!("You're bleeding ({bleeding} wound{}).", if bleeding == 1 { "" } else { "s" });
+            return format!(
+                "You're bleeding ({bleeding} wound{}).",
+                if bleeding == 1 { "" } else { "s" }
+            );
         }
         if !self.injuries.is_empty() {
             return format!("{} open wound(s).", self.injuries.len());
@@ -202,7 +205,12 @@ impl InjurySheet {
     }
 
     /// Tend one wound by id. Returns false if not found or schedule blocked.
-    pub fn tend_wound(&mut self, wound_id: &str, quality: i32, beat: u32) -> Result<(), &'static str> {
+    pub fn tend_wound(
+        &mut self,
+        wound_id: &str,
+        quality: i32,
+        beat: u32,
+    ) -> Result<(), &'static str> {
         let w = self
             .injuries
             .iter_mut()
@@ -352,7 +360,13 @@ mod tests {
     #[test]
     fn bleed_kills_when_elapsed() {
         let mut sheet = InjurySheet::default();
-        let mut w = make_wound("w1", "leg", DamageMechanism::Cut, WoundSeverity::Deep, false);
+        let mut w = make_wound(
+            "w1",
+            "leg",
+            DamageMechanism::Cut,
+            WoundSeverity::Deep,
+            false,
+        );
         if let Some(b) = w.bleed.as_mut() {
             b.lethal_at = 4;
             b.rate = 2;
@@ -367,7 +381,13 @@ mod tests {
     fn tend_stops_bleed() {
         let mut sheet = InjurySheet::default();
         sheet.apply_wound(
-            make_wound("w1", "arm", DamageMechanism::Cut, WoundSeverity::Moderate, true),
+            make_wound(
+                "w1",
+                "arm",
+                DamageMechanism::Cut,
+                WoundSeverity::Moderate,
+                true,
+            ),
             99,
         );
         assert!(sheet.injuries[0].bleed.is_some());

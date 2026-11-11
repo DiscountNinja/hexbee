@@ -27,11 +27,7 @@ pub fn is_pure_banter(input: &str) -> bool {
 }
 
 /// Legacy helper — prefer [`crate::secrets::SecretsCatalog::bind_talk`].
-pub fn detect_talk_check(
-    input: &str,
-    focus: &TalkFocus,
-    world: &WorldState,
-) -> Option<CheckKind> {
+pub fn detect_talk_check(input: &str, focus: &TalkFocus, world: &WorldState) -> Option<CheckKind> {
     let cat = crate::secrets::SecretsCatalog::bundled();
     match cat.bind_talk(input, focus, world) {
         Ok(crate::secrets::TalkBind::Tagged(id)) => cat
@@ -78,8 +74,10 @@ pub fn wants_social_outcome(input: &str) -> bool {
         || lower.contains("any chance you'd")
         || lower.contains("please let")
         || (lower.contains("draw") && lower.contains("knife"))
-        || (lower.contains("ask") && (lower.contains("password") || lower.contains("word") || lower.contains("secret")))
-        || (lower.contains("tell me") && (lower.contains("password") || lower.contains("word") || lower.contains("secret")))
+        || (lower.contains("ask")
+            && (lower.contains("password") || lower.contains("word") || lower.contains("secret")))
+        || (lower.contains("tell me")
+            && (lower.contains("password") || lower.contains("word") || lower.contains("secret")))
 }
 
 /// Social push with no authored secret — generic move bag (compliments, insults, etc.).
@@ -113,9 +111,7 @@ fn is_greeting_only(lower: &str) -> bool {
     matches!(
         lower.trim(),
         "hello" | "hi" | "hey" | "howdy" | "greetings" | "good evening" | "good day"
-    ) || (lower.starts_with("hello ")
-        || lower.starts_with("hi ")
-        || lower.starts_with("hey "))
+    ) || (lower.starts_with("hello ") || lower.starts_with("hi ") || lower.starts_with("hey "))
         && !lower.contains('?')
         && !wants_social_outcome(lower)
 }

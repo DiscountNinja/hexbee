@@ -84,12 +84,30 @@ impl LexiconEntryRaw {
 fn kernel_defaults() -> Vec<LexiconEntry> {
     vec![
         entry("help", "command.help", LexiconKind::Command, None, None),
-        entry("inventory", "command.inventory", LexiconKind::Command, None, None),
+        entry(
+            "inventory",
+            "command.inventory",
+            LexiconKind::Command,
+            None,
+            None,
+        ),
         entry("inv", "command.inventory", LexiconKind::Command, None, None),
         entry("look", "command.look", LexiconKind::Command, None, None),
-        entry("look around", "command.look", LexiconKind::Command, None, None),
+        entry(
+            "look around",
+            "command.look",
+            LexiconKind::Command,
+            None,
+            None,
+        ),
         entry("leave", "command.leave", LexiconKind::Command, None, None),
-        entry("quit tavern", "command.leave", LexiconKind::Command, None, None),
+        entry(
+            "quit tavern",
+            "command.leave",
+            LexiconKind::Command,
+            None,
+            None,
+        ),
         entry("dict", "command.dict", LexiconKind::Command, None, None),
     ]
 }

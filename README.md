@@ -46,9 +46,9 @@ Phase 3: Can HexBee coordinate sustained work across multiple agents and systems
 ## Quick start
 
 ```bash
-# classify (purpose / SceneBind) + dialog (Actor / Narrator)
-ollama pull qwen2.5:0.5b
-ollama pull qwen2.5:7b
+# fast JSON (and the fallback if the dialog tag is missing) + narration / speech model
+ollama pull qwen3.5:0.8b
+ollama pull phi4-mini
 
 cargo run -p hexbee-cli
 ```
@@ -64,8 +64,8 @@ Environment:
 
 | Variable | Meaning |
 |----------|---------|
-| `HEXBEE_MODEL` | Ollama classify model tag (default `qwen2.5:0.5b`) — purpose / SceneBind |
-| `HEXBEE_DIALOG_MODEL` | Ollama dialog model tag (default `qwen2.5:7b`) — Actor / Narrator paint |
+| `HEXBEE_MODEL` | Ollama tag for small JSON calls, and the fallback when the dialog tag is missing (default `qwen3.5:0.8b`) |
+| `HEXBEE_DIALOG_MODEL` | Ollama tag for narration, speech, and Purpose / SceneBind (default `phi4-mini`) |
 | `HEXBEE_OLLAMA_KEEP_ALIVE` | Ollama only: keep model loaded (`-1` default, or `30m` / seconds) |
 | `HEXBEE_SEED` | RNG seed for deterministic combat/checks |
 | `HEXBEE_LOG_FILE` | Log path (default `logs/hexbee.log`) |

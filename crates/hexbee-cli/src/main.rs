@@ -13,6 +13,15 @@ use tracing::{info, warn};
 use llm_gate::ensure_llm_or_exit;
 use ui::{draw_board, print_scroll_lines, scroll_tail, term_height, with_spinner, LineEditor};
 
+/// Save, unload Ollama models, print bye, exit. Used for Ctrl-C / quit / errors.
+fn shutdown_hexbee(kernel: &mut Kernel, llm: &DualOllamaClient, code: i32) -> ! {
+    kernel.save_if_dirty();
+    eprintln!("Stopping models…");
+    llm.unload_models_blocking();
+    eprintln!("👋 Bye.");
+    std::process::exit(code);
+}
+
 #[tokio::main]
 async fn main() {
     let config = Config::default();
@@ -38,13 +47,19 @@ async fn main() {
     // LLM is required — block until online or the operator cancels.
     ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
 
+    // Spin the configured agents into memory before the first play turn.
+    let _ = with_spinner("loading interpreter", async { llm.warm_classify().await }).await;
+    if config.ollama_model != config.ollama_dialog_model {
+        let _ = with_spinner("loading narrator", async { llm.warm_dialog().await }).await;
+    }
+
     let model_splash = if config.ollama_model == config.ollama_dialog_model {
         kernel
             .ai_status()
             .splash_model_line(&config.ollama_base_url)
     } else {
         format!(
-            "🤖 Classify: {} | Dialog: {} @ {}",
+            "🤖 Fast JSON: {} | Narration + speech: {} @ {}",
             config.ollama_model, config.ollama_dialog_model, config.ollama_base_url
         )
     };
@@ -89,15 +104,11 @@ async fn main() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("input error: {e}");
-                kernel.save_if_dirty();
-                eprintln!("👋 Bye.");
-                std::process::exit(1);
+                shutdown_hexbee(&mut kernel, &llm, 1);
             }
         }) else {
-            // Ctrl-C / Ctrl-D / EOF — save and exit the process.
-            kernel.save_if_dirty();
-            eprintln!("👋 Bye.");
-            std::process::exit(0);
+            // Ctrl-C / Ctrl-D / EOF — save, unload models, exit.
+            shutdown_hexbee(&mut kernel, &llm, 0);
         };
         let line = line.trim();
         if line.is_empty() {
@@ -114,7 +125,7 @@ async fn main() {
             continue;
         }
 
-        if try_start_hex(&mut kernel, line, &mut editor) {
+        if try_start_hex(&mut kernel, line, &mut editor, &llm) {
             ensure_llm_or_exit(&mut kernel, &llm, &mut editor);
             run_active_hex_turn(&mut kernel, &llm, &mut editor).await;
             if !kernel.has_active_hex() {
@@ -128,9 +139,14 @@ async fn main() {
         match kernel.run_turn(line, Some(&llm as &dyn LlmClient)) {
             Ok(out) => {
                 if out.quit {
-                    log.push("👋 Bye.".into());
                     log.push(metrics_snapshot().render_text());
-                    break;
+                    draw_board(
+                        &kernel.board_title("Hexbee"),
+                        &log.join("\n"),
+                        "💡 quitting",
+                        "",
+                    );
+                    shutdown_hexbee(&mut kernel, &llm, 0);
                 }
                 if out.reset {
                     match reset_bundled_campaign() {
@@ -155,15 +171,20 @@ async fn main() {
     }
 }
 
-fn try_start_hex(kernel: &mut Kernel, line: &str, editor: &mut LineEditor) -> bool {
+fn try_start_hex(
+    kernel: &mut Kernel,
+    line: &str,
+    editor: &mut LineEditor,
+    llm: &DualOllamaClient,
+) -> bool {
     let lower = line.to_lowercase();
     if let Some(boot) = kernel.consume_scenario_boot(&lower) {
         match boot {
             "new" => {
                 let _ = reset_bundled_campaign();
-                start_tavern(kernel, editor);
+                start_tavern(kernel, editor, llm);
             }
-            _ => start_tavern(kernel, editor),
+            _ => start_tavern(kernel, editor, llm),
         }
         return kernel.has_active_hex();
     }
@@ -174,7 +195,7 @@ fn try_start_hex(kernel: &mut Kernel, line: &str, editor: &mut LineEditor) -> bo
                 if id == "cards" {
                     start_cards(kernel);
                 } else {
-                    start_tavern(kernel, editor);
+                    start_tavern(kernel, editor, llm);
                 }
                 return true;
             }
@@ -183,7 +204,7 @@ fn try_start_hex(kernel: &mut Kernel, line: &str, editor: &mut LineEditor) -> bo
                 return false;
             }
             ShellRoute::LoadCampaign(path) => {
-                start_tavern_at(kernel, &path, editor);
+                start_tavern_at(kernel, &path, editor, llm);
                 return kernel.has_active_hex();
             }
             _ => {}
@@ -212,13 +233,13 @@ fn reset_bundled_campaign() -> Result<(), String> {
     Ok(())
 }
 
-fn start_tavern(kernel: &mut Kernel, editor: &mut LineEditor) {
+fn start_tavern(kernel: &mut Kernel, editor: &mut LineEditor, llm: &DualOllamaClient) {
     let (hex, campaign) = TavernHex::open_bundled();
     if let Err(e) = kernel.start_hex(Box::new(hex), campaign) {
         warn!(%e, "failed to start tavern");
     } else {
         info!("tavern hex started from bundled campaign");
-        run_character_creator(kernel, editor, false);
+        run_character_creator(kernel, editor, llm, false);
     }
 }
 
@@ -231,36 +252,43 @@ fn start_cards(kernel: &mut Kernel) {
     }
 }
 
-fn start_tavern_at(kernel: &mut Kernel, path: &str, editor: &mut LineEditor) {
+fn start_tavern_at(
+    kernel: &mut Kernel,
+    path: &str,
+    editor: &mut LineEditor,
+    llm: &DualOllamaClient,
+) {
     let hex = TavernHex::new(&hexbee_store::Campaign::load(path).unwrap_or_else(|e| {
         warn!(%e, path, "campaign load failed, using bundled");
         hexbee_store::Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).expect("bundled")
     }));
     if let Ok(campaign) = hexbee_store::Campaign::load(path) {
         if kernel.start_hex(Box::new(hex), campaign).is_ok() {
-            run_character_creator(kernel, editor, false);
+            run_character_creator(kernel, editor, llm, false);
         }
     }
 }
 
-fn prompt_line(kernel: &mut Kernel, editor: &mut LineEditor, label: &str) -> String {
+fn prompt_line(
+    kernel: &mut Kernel,
+    editor: &mut LineEditor,
+    llm: &DualOllamaClient,
+    label: &str,
+) -> String {
     match editor.prompt(label) {
         Ok(Some(v)) => v,
-        Ok(None) => {
-            kernel.save_if_dirty();
-            eprintln!("👋 Bye.");
-            std::process::exit(0);
-        }
-        Err(_) => {
-            kernel.save_if_dirty();
-            eprintln!("👋 Bye.");
-            std::process::exit(1);
-        }
+        Ok(None) => shutdown_hexbee(kernel, llm, 0),
+        Err(_) => shutdown_hexbee(kernel, llm, 1),
     }
 }
 
 /// Name → build preset/custom → skills → write sheet. Replaces name-only prompt.
-fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bool) {
+fn run_character_creator(
+    kernel: &mut Kernel,
+    editor: &mut LineEditor,
+    llm: &DualOllamaClient,
+    force: bool,
+) {
     if !force && !kernel.needs_chargen() {
         return;
     }
@@ -273,7 +301,7 @@ fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bo
             "letters or numbers · Enter when ready",
             "",
         );
-        let reply = prompt_line(kernel, editor, "name>");
+        let reply = prompt_line(kernel, editor, llm, "name>");
         match kernel.apply_player_name(&reply) {
             Ok(()) => break reply.trim().to_string(),
             Err(e) => warn!(%e, "invalid player name"),
@@ -297,9 +325,11 @@ fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bo
         &name,
     );
     let mut build = loop {
-        let reply = prompt_line(kernel, editor, "build>").trim().to_lowercase();
+        let reply = prompt_line(kernel, editor, llm, "build>")
+            .trim()
+            .to_lowercase();
         if reply == "custom" || reply == "c" {
-            break custom_array_build(kernel, editor);
+            break custom_array_build(kernel, editor, llm);
         }
         if let Some(p) = hexbee_hex_rpg::BuildPreset::parse(&reply) {
             break hexbee_hex_rpg::CharacterBuild::from_preset(p);
@@ -308,7 +338,7 @@ fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bo
     };
 
     // 3. Confirm / edit skills
-    build = edit_skills(kernel, editor, build);
+    build = edit_skills(kernel, editor, llm, build);
 
     draw_board(
         "Character Creator",
@@ -316,9 +346,9 @@ fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bo
         "Enter to confirm · or type redo to restart skills",
         &name,
     );
-    let confirm = prompt_line(kernel, editor, "ok>");
+    let confirm = prompt_line(kernel, editor, llm, "ok>");
     if confirm.trim().eq_ignore_ascii_case("redo") {
-        build = edit_skills(kernel, editor, build);
+        build = edit_skills(kernel, editor, llm, build);
     }
 
     let json = build.to_stats_json();
@@ -329,7 +359,11 @@ fn run_character_creator(kernel: &mut Kernel, editor: &mut LineEditor, force: bo
     }
 }
 
-fn custom_array_build(kernel: &mut Kernel, editor: &mut LineEditor) -> hexbee_hex_rpg::CharacterBuild {
+fn custom_array_build(
+    kernel: &mut Kernel,
+    editor: &mut LineEditor,
+    llm: &DualOllamaClient,
+) -> hexbee_hex_rpg::CharacterBuild {
     use hexbee_hex_rpg::{AbilityScores, STANDARD_ARRAY};
     draw_board(
         "Custom Build",
@@ -342,7 +376,7 @@ Enter six numbers separated by spaces (must be those values).",
         "",
     );
     let scores = loop {
-        let reply = prompt_line(kernel, editor, "array>");
+        let reply = prompt_line(kernel, editor, llm, "array>");
         let nums: Vec<i32> = reply
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
@@ -373,6 +407,7 @@ Enter six numbers separated by spaces (must be those values).",
 fn edit_skills(
     kernel: &mut Kernel,
     editor: &mut LineEditor,
+    llm: &DualOllamaClient,
     mut build: hexbee_hex_rpg::CharacterBuild,
 ) -> hexbee_hex_rpg::CharacterBuild {
     use hexbee_hex_rpg::{Skill, SKILL_PICKS};
@@ -397,7 +432,7 @@ Current: {current}\n\n{catalog}\n\nEnter to keep current."
         "e.g. 15 16 11 12  or  persuasion intimidation insight stealth",
         "",
     );
-    let reply = prompt_line(kernel, editor, "skills>");
+    let reply = prompt_line(kernel, editor, llm, "skills>");
     let trimmed = reply.trim();
     if trimmed.is_empty() {
         if build.skills.len() == SKILL_PICKS {
@@ -476,7 +511,7 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor
             if is_reset_command(reply.trim()) {
                 if let Ok(out) = kernel.run_turn("reset", None) {
                     if out.reset {
-                        run_character_creator(kernel, editor, true);
+                        run_character_creator(kernel, editor, llm, true);
                         last_paint = kernel.scene_paint_fingerprint();
                         with_spinner("setting the scene", async {
                             kernel.prepare_scene(Some(llm as &dyn LlmClient));
@@ -502,15 +537,11 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor
             Ok(v) => v,
             Err(e) => {
                 eprintln!("input error: {e}");
-                kernel.save_if_dirty();
-                eprintln!("👋 Bye.");
-                std::process::exit(1);
+                shutdown_hexbee(kernel, llm, 1);
             }
         }) else {
-            // Ctrl-C / Ctrl-D / EOF — save and exit the process (not empty-line continue).
-            kernel.save_if_dirty();
-            eprintln!("👋 Bye.");
-            std::process::exit(0);
+            // Ctrl-C / Ctrl-D / EOF — save, unload models, exit.
+            shutdown_hexbee(kernel, llm, 0);
         };
         let line = line.trim();
         if line.is_empty() {
@@ -518,9 +549,8 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor
         }
 
         if matches!(line.to_lowercase().as_str(), "quit" | "exit") {
-            kernel.save_if_dirty();
             kernel.end_session();
-            break;
+            shutdown_hexbee(kernel, llm, 0);
         }
 
         let feed_before = feed.len();
@@ -545,7 +575,7 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor
             Ok(out) => {
                 if out.quit {
                     kernel.end_session();
-                    break;
+                    shutdown_hexbee(kernel, llm, 0);
                 }
                 if out.fog_gate {
                     feed.clear();
@@ -572,7 +602,7 @@ async fn run_active_hex_turn(kernel: &mut Kernel, llm: &DualOllamaClient, editor
                 }
                 push_turn_lines(&mut feed, &out.lines);
                 if out.reset {
-                    run_character_creator(kernel, editor, true);
+                    run_character_creator(kernel, editor, llm, true);
                     last_paint = kernel.scene_paint_fingerprint();
                     with_spinner("setting the scene", async {
                         kernel.prepare_scene(Some(llm as &dyn LlmClient));

@@ -45,6 +45,45 @@ impl OllamaClient {
         &self.model
     }
 
+    /// Tiny JSON completion so Ollama loads the weights into memory.
+    pub async fn warm(&self) -> LlmResult<String> {
+        self.complete_json(
+            "Return ONLY JSON with key line (string).",
+            r#"Reply ready as {"line":"ready"}."#,
+        )
+        .await
+    }
+
+    /// Ask Ollama to unload this model (`keep_alive: 0`).
+    pub async fn unload(&self) -> LlmResult<()> {
+        let url = format!("{}/api/generate", self.base_url);
+        let body = serde_json::json!({
+            "model": self.model,
+            "keep_alive": 0,
+            "stream": false,
+        });
+        debug!(model = %self.model, "ollama unload");
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Http(e.to_string()))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Http(e.to_string()))?;
+        if !status.is_success() {
+            warn!(%status, body = %text, model = %self.model, "ollama unload non-success");
+            return Err(LlmError::Http(format!("unload status {status}: {text}")));
+        }
+        info!(model = %self.model, "ollama unloaded");
+        Ok(())
+    }
+
     fn model_listed(configured: &str, names: &[String]) -> bool {
         let want = configured.trim().to_lowercase();
         if want.is_empty() {
@@ -87,11 +126,7 @@ struct PsResponse {
 }
 
 impl LlmClient for OllamaClient {
-    fn complete<'a>(
-        &'a self,
-        system: &'a str,
-        user: &'a str,
-    ) -> BoxFuture<'a, LlmResult<String>> {
+    fn complete<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, LlmResult<String>> {
         self.chat(system, user, false)
     }
 
@@ -105,6 +140,10 @@ impl LlmClient for OllamaClient {
 
     fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
         self
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model
     }
 
     fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
@@ -368,8 +407,8 @@ mod tests {
     fn keep_alive_default_is_indefinite() {
         assert_eq!(parse_keep_alive(None), serde_json::json!(-1));
         assert_eq!(parse_keep_alive(Some("")), serde_json::json!(-1));
-        let client =
-            OllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b").with_keep_alive(serde_json::json!(-1));
+        let client = OllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b")
+            .with_keep_alive(serde_json::json!(-1));
         assert_eq!(client.keep_alive, serde_json::json!(-1));
     }
 

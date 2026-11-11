@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{Activity, ActorStance, home_for};
+use crate::activity::{home_for, Activity, ActorStance};
 use crate::combat::{
     DiseaseSheet, InjurySheet, InventoryCharges, MoraleBoard, ResourceConfig, ResourceSheet,
     SceneDistances, SceneHazard, SchoolEffect, SkillRanks,
@@ -72,7 +72,9 @@ impl Location {
         if lower.contains("outside") || lower.contains("street") || lower.contains("porch") {
             return Some(Location::Outside);
         }
-        if lower.contains("main hall") || lower.contains("into the hall") || lower.contains("to the hall")
+        if lower.contains("main hall")
+            || lower.contains("into the hall")
+            || lower.contains("to the hall")
         {
             return Some(Location::MainHall);
         }

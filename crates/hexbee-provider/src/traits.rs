@@ -26,7 +26,9 @@ pub enum LlmStatus {
         model: String,
         running: Option<String>,
     },
-    Offline { detail: String },
+    Offline {
+        detail: String,
+    },
 }
 
 impl LlmStatus {
@@ -93,11 +95,7 @@ mod tests {
 
 /// Minimal chat completion interface.
 pub trait LlmClient: Send + Sync {
-    fn complete<'a>(
-        &'a self,
-        system: &'a str,
-        user: &'a str,
-    ) -> BoxFuture<'a, LlmResult<String>>;
+    fn complete<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, LlmResult<String>>;
 
     /// Prefer JSON-shaped replies (Ollama `format: json`). Default: same as [`complete`].
     fn complete_json<'a>(
@@ -108,8 +106,16 @@ pub trait LlmClient: Send + Sync {
         self.complete(system, user)
     }
 
-    /// Client for Actor / Narrator paint (may be a larger model peer).
+    /// Client for Actor / Narrator paint and path classification (Purpose, SceneBind).
     fn dialog<'a>(&'a self) -> &'a dyn LlmClient;
+
+    /// Model tag this client sends. Empty when the client has no model.
+    ///
+    /// Purpose reads this from [`dialog`](LlmClient::dialog), because that peer
+    /// is the one that classifies the line.
+    fn model_id(&self) -> &str {
+        ""
+    }
 
     /// Lightweight reachability check — no chat generation.
     /// Default: offline (providers must override).

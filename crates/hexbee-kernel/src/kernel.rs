@@ -29,6 +29,8 @@ pub struct Kernel {
     ai_status: LlmStatus,
     /// Shell waiting for New / Continue / Load after Play RPG.
     awaiting_scenario_menu: bool,
+    /// Operator feed: organ routing traces (🔧). Off until `debug`.
+    debug_feed: bool,
 }
 
 impl Kernel {
@@ -42,7 +44,20 @@ impl Kernel {
                 detail: "not probed yet".into(),
             },
             awaiting_scenario_menu: false,
+            debug_feed: false,
         }
+    }
+
+    /// Drop organ traces unless the operator turned `debug` on.
+    /// Clarify questions (❓) stay either way.
+    fn visible_feed_lines(&self, lines: Vec<String>) -> Vec<String> {
+        if self.debug_feed {
+            return lines;
+        }
+        lines
+            .into_iter()
+            .filter(|l| !l.trim_start().starts_with('🔧'))
+            .collect()
     }
 
     pub fn awaiting_scenario_menu(&self) -> bool {
@@ -315,6 +330,21 @@ impl Kernel {
 
     fn run_command(&mut self, intent: &Intent, llm: Option<&dyn LlmClient>) -> Result<TurnOutput> {
         let cmd = KernelCommand::parse(&intent.raw);
+        if matches!(cmd, KernelCommand::Debug) {
+            self.debug_feed = !self.debug_feed;
+            let line = if self.debug_feed {
+                "🔧 Debug on — organ traces on the feed."
+            } else {
+                "Debug off — organ traces hidden."
+            };
+            return Ok(TurnOutput {
+                lines: vec![line.into()],
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+            });
+        }
         if matches!(cmd, KernelCommand::Next) && self.hex.is_some() && self.campaign.is_some() {
             if let Some(out) = self.try_pass_seat(intent, llm)? {
                 return Ok(out);
@@ -491,7 +521,7 @@ impl Kernel {
 
         let ended = hex.is_over();
         Ok(Some(TurnOutput {
-            lines: output.lines,
+            lines: self.visible_feed_lines(output.lines),
             quit: false,
             ended,
             reset: false,
@@ -558,7 +588,7 @@ impl Kernel {
 
         let ended = hex.is_over();
         Ok(TurnOutput {
-            lines: output.lines,
+            lines: self.visible_feed_lines(output.lines),
             quit: false,
             ended,
             reset: false,
@@ -786,6 +816,33 @@ mod tests {
         assert!(k.ai_online());
         assert_eq!(k.board_title("Tavern RPG"), "Tavern RPG");
         assert!(k.llm_if_online(Some(&llm as &dyn LlmClient)).is_some());
+    }
+
+    #[test]
+    fn debug_off_hides_wrench_traces_and_keeps_clarify() {
+        let k = Kernel::new(Config::default());
+        let lines = k.visible_feed_lines(vec![
+            "🔧 Purpose Talk targets=[groll]".into(),
+            "🔧 Clarify gate".into(),
+            "❓ Did you mean the `options` command, or say \"options\" in character?".into(),
+            "1) Run `options` (settings / command)".into(),
+        ]);
+        assert!(lines.iter().all(|l| !l.starts_with('🔧')));
+        assert!(lines.iter().any(|l| l.starts_with('❓')));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn debug_toggles_the_feed() {
+        let mut k = Kernel::new(Config::default());
+        let on = k.run_turn("debug", None).expect("on");
+        assert!(on.lines.iter().any(|l| l.contains("Debug on")));
+        assert!(k.debug_feed);
+        let shown = k.visible_feed_lines(vec!["🔧 Talk bind previous".into(), "Sally nods.".into()]);
+        assert_eq!(shown.len(), 2);
+        let off = k.run_turn("debug", None).expect("off");
+        assert!(off.lines.iter().any(|l| l.contains("Debug off")));
+        assert!(!k.debug_feed);
     }
 
     #[test]

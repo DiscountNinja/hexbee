@@ -13,4 +13,4 @@ pub use retry::{
     complete_json_with_retry, complete_json_with_retry_nudge, complete_with_retry,
     DEFAULT_JSON_ATTEMPTS,
 };
-pub use traits::{LlmClient, LlmError, LlmResult, LlmStatus};
+pub use traits::{BoxFuture, LlmClient, LlmError, LlmResult, LlmStatus};

@@ -3,10 +3,12 @@
 use serde::Deserialize;
 use tracing::info;
 
-use hexbee_provider::{complete_json_with_retry, DEFAULT_JSON_ATTEMPTS};
 use hexbee_provider::LlmClient;
+use hexbee_provider::{complete_json_with_retry, DEFAULT_JSON_ATTEMPTS};
 
-use crate::organs::dialogue::{looks_like_fact_dump, looks_like_llm_refusal, looks_like_wrong_speaker_relay};
+use crate::organs::dialogue::{
+    looks_like_fact_dump, looks_like_llm_refusal, looks_like_wrong_speaker_relay,
+};
 use crate::state::NpcId;
 
 /// One ambient extra the model may invent for a room.
@@ -319,7 +321,10 @@ fn split_acted_speech(text: &str) -> Option<(String, String)> {
     let lower = trimmed.to_lowercase();
     for mark in SPOKEN {
         if let Some(at) = lower.find(mark) {
-            let acted = trimmed[..at].trim().trim_end_matches(['.', ',', ';']).trim();
+            let acted = trimmed[..at]
+                .trim()
+                .trim_end_matches(['.', ',', ';'])
+                .trim();
             let said = trimmed[at + mark.len()..].trim().trim_matches('"').trim();
             if is_first_person_action(acted) {
                 return Some((acted.to_string(), said.to_string()));
@@ -327,13 +332,20 @@ fn split_acted_speech(text: &str) -> Option<(String, String)> {
         }
     }
     if is_first_person_action(trimmed) {
-        return Some((trimmed.trim_end_matches(['.', '!']).trim().to_string(), String::new()));
+        return Some((
+            trimmed.trim_end_matches(['.', '!']).trim().to_string(),
+            String::new(),
+        ));
     }
     None
 }
 
 fn is_first_person_action(text: &str) -> bool {
-    let lower = text.trim().trim_end_matches(['.', '!', '?']).trim().to_lowercase();
+    let lower = text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_lowercase();
     let body = lower
         .strip_prefix("i'll ")
         .or_else(|| lower.strip_prefix("i "))
@@ -344,12 +356,14 @@ fn is_first_person_action(text: &str) -> bool {
     };
     const VERBS: &[&str] = &[
         "walk", "pet", "pat", "stroke", "scratch", "nuzzle", "sit", "stand", "look", "go",
-        "approach", "open", "grab", "touch", "shove", "push", "pull", "climb", "sneak",
-        "search", "examine", "pick", "take", "give", "hand", "drink", "eat", "knock", "lean",
-        "step", "move", "reach", "draw", "swing", "hit", "kick", "lift", "break", "crouch",
-        "kneel", "wave", "peer", "watch",
+        "approach", "open", "grab", "touch", "shove", "push", "pull", "climb", "sneak", "search",
+        "examine", "pick", "take", "give", "hand", "drink", "eat", "knock", "lean", "step", "move",
+        "reach", "draw", "swing", "hit", "kick", "lift", "break", "crouch", "kneel", "wave",
+        "peer", "watch",
     ];
-    VERBS.iter().any(|verb| body.starts_with(verb) || body.contains(&format!(" {verb}")))
+    VERBS
+        .iter()
+        .any(|verb| body.starts_with(verb) || body.contains(&format!(" {verb}")))
 }
 
 /// Speech directed at an NPC with vocative stripped (`Hey Sally, …` → `…`).
@@ -421,11 +435,7 @@ pub fn authored_player_speech(player_line: &str, npc_name: &str) -> Option<Strin
                 || before_l.contains("speak")
             {
                 let s = speech_to_npc(after, npc_name);
-                return Some(if s.is_empty() {
-                    after.to_string()
-                } else {
-                    s
-                });
+                return Some(if s.is_empty() { after.to_string() } else { s });
             }
         }
     }
@@ -821,7 +831,11 @@ mod tests {
     fn first_person_pet_is_an_action_not_speech() {
         let p = split_player_line("I walk over to the kitty and pet the kitty.");
         assert!(p.action.to_lowercase().contains("pet"));
-        assert!(p.speech.is_empty(), "a bare action is not spoken, got {}", p.speech);
+        assert!(
+            p.speech.is_empty(),
+            "a bare action is not spoken, got {}",
+            p.speech
+        );
         let shown = format_player_display("Benny", &p);
         assert!(shown.starts_with("🎬"));
         assert!(!shown.contains("💬"));
@@ -867,10 +881,7 @@ mod tests {
 
     #[test]
     fn normalize_strips_speaker_and_none() {
-        assert_eq!(
-            normalize_npc_line("Dewr: (none)", "Dewr"),
-            ""
-        );
+        assert_eq!(normalize_npc_line("Dewr: (none)", "Dewr"), "");
         assert_eq!(
             normalize_npc_line(r#"Dewr: "Fine. Scram.""#, "Dewr"),
             r#""Fine. Scram.""#
@@ -957,7 +968,8 @@ mod tests {
 
     #[test]
     fn finalize_rejects_fact_dump() {
-        let facts = "Cloaked_patron_in_corner=true; dewr_inside_near_door=true; kitchen_door_visible=true";
+        let facts =
+            "Cloaked_patron_in_corner=true; dewr_inside_near_door=true; kitchen_door_visible=true";
         let fb = r#"*cloak shifts, voice low* "Move along.""#;
         let out = finalize_npc_line(facts, "Groll", "Groll", fb);
         assert_eq!(out, fb);

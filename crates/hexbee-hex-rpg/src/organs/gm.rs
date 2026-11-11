@@ -52,7 +52,9 @@ fn runtime_pointer<'a>(runtime: &'a serde_json::Value, key: &str) -> Option<&'a 
         }
         return Some(cur);
     }
-    runtime.get(key).or_else(|| runtime.get("player").and_then(|p| p.get(key)))
+    runtime
+        .get(key)
+        .or_else(|| runtime.get("player").and_then(|p| p.get(key)))
 }
 
 fn runtime_get_bool(runtime: &serde_json::Value, key: &str) -> bool {

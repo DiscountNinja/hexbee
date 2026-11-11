@@ -124,10 +124,9 @@ impl Skill {
             | Skill::Medicine
             | Skill::Perception
             | Skill::Survival => Ability::Wis,
-            Skill::Deception
-            | Skill::Intimidation
-            | Skill::Performance
-            | Skill::Persuasion => Ability::Cha,
+            Skill::Deception | Skill::Intimidation | Skill::Performance | Skill::Persuasion => {
+                Ability::Cha
+            }
         }
     }
 

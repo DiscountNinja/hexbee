@@ -181,8 +181,16 @@ fn direction_from_bind(
 
 fn asks_about_exits(lower: &str) -> bool {
     [
-        "exit", "exits", "door", "doors", "stairs", "way out", "ways out", "leave from",
-        "get out", "go out",
+        "exit",
+        "exits",
+        "door",
+        "doors",
+        "stairs",
+        "way out",
+        "ways out",
+        "leave from",
+        "get out",
+        "go out",
     ]
     .iter()
     .any(|w| lower.contains(w))
@@ -303,6 +311,10 @@ fn authored_path(normalized: &str) -> bool {
     if hit.action_hint.as_deref() == Some("look") && look_names_subject(normalized) {
         return false;
     }
+    // Physical verbs still roll through direction (shove, press, pry, …).
+    if hit.action_hint.as_deref() == Some("manipulate") {
+        return false;
+    }
     if hit.mode == TurnMode::Talk {
         return kind_of(normalized, &[]) == Kind::Character;
     }
@@ -419,9 +431,9 @@ fn is_self_or_price(lower: &str) -> bool {
 }
 
 fn creature_word(lower: &str) -> bool {
-    tokens(lower).into_iter().any(|w| {
-        is_cat(&w) || is_dog(&w) || is_generic_creature(&w)
-    })
+    tokens(lower)
+        .into_iter()
+        .any(|w| is_cat(&w) || is_dog(&w) || is_generic_creature(&w))
 }
 
 fn creature_subject(lower: &str) -> Option<String> {
@@ -457,19 +469,46 @@ fn is_dog(w: &str) -> bool {
 fn is_generic_creature(w: &str) -> bool {
     matches!(
         w,
-        "animal" | "animals" | "pet" | "pets" | "monster" | "monsters" | "beast" | "beasts" | "creature" | "creatures"
+        "animal"
+            | "animals"
+            | "pet"
+            | "pets"
+            | "monster"
+            | "monsters"
+            | "beast"
+            | "beasts"
+            | "creature"
+            | "creatures"
     )
 }
 
 fn ability_from_line(lower: &str) -> Option<Ability> {
-    if contains_any(lower, &["shove", "push", "force", "break", "lift", "smash", "pry", "wrestle", "strength"])
-    {
+    if contains_any(
+        lower,
+        &[
+            "shove", "push", "force", "break", "lift", "smash", "pry", "wrestle", "strength",
+        ],
+    ) {
         return Some(Ability::Str);
     }
-    if contains_any(lower, &["sneak", "climb", "dodge", "slip", "grab", "palm", "dexterity"]) {
+    if contains_any(
+        lower,
+        &[
+            "sneak",
+            "climb",
+            "dodge",
+            "slip",
+            "grab",
+            "palm",
+            "dexterity",
+        ],
+    ) {
         return Some(Ability::Dex);
     }
-    if contains_any(lower, &["endure", "chug", "hold on", "resist", "constitution"]) {
+    if contains_any(
+        lower,
+        &["endure", "chug", "hold on", "resist", "constitution"],
+    ) {
         return Some(Ability::Con);
     }
     if contains_any(
@@ -478,11 +517,24 @@ fn ability_from_line(lower: &str) -> Option<Ability> {
     ) {
         return Some(Ability::Int);
     }
-    if contains_any(lower, &["notice", "spot", "soothe", "calm", "pet", "sense", "wisdom"]) {
+    if contains_any(
+        lower,
+        &["notice", "spot", "soothe", "calm", "pet", "sense", "wisdom"],
+    ) {
         return Some(Ability::Wis);
     }
-    if contains_any(lower, &["intimidate", "persuade", "charm", "flirt", "deceive", "lie", "charisma"])
-    {
+    if contains_any(
+        lower,
+        &[
+            "intimidate",
+            "persuade",
+            "charm",
+            "flirt",
+            "deceive",
+            "lie",
+            "charisma",
+        ],
+    ) {
         return Some(Ability::Cha);
     }
     None
@@ -493,8 +545,10 @@ fn contains_any(lower: &str, words: &[&str]) -> bool {
 }
 
 fn harmless(lower: &str) -> bool {
-    contains_any(lower, &["pet", "touch", "pat", "stroke", "scratch", "nuzzle"])
-        && ability_from_line(lower) == Some(Ability::Wis)
+    contains_any(
+        lower,
+        &["pet", "touch", "pat", "stroke", "scratch", "nuzzle"],
+    ) && ability_from_line(lower) == Some(Ability::Wis)
         && !contains_any(lower, &["shove", "force", "break", "smash", "pry"])
 }
 
@@ -513,10 +567,7 @@ async fn resolve_perceive(game: &mut TavernGame, direction: &Direction) -> Vec<G
     };
     if let Some(text) = notice_storage_seal_look(game, direction) {
         return vec![
-            GameEvent::Debug(format!(
-                "{verb} subject={} kind={kind}",
-                direction.subject
-            )),
+            GameEvent::Debug(format!("{verb} subject={} kind={kind}", direction.subject)),
             GameEvent::Narration(text),
         ];
     }
@@ -527,10 +578,7 @@ async fn resolve_perceive(game: &mut TavernGame, direction: &Direction) -> Vec<G
         Kind::Place => look_scene_line(&game.world, &game.scene),
     };
     vec![
-        GameEvent::Debug(format!(
-            "{verb} subject={} kind={kind}",
-            direction.subject
-        )),
+        GameEvent::Debug(format!("{verb} subject={} kind={kind}", direction.subject)),
         GameEvent::Narration(text),
     ]
 }
@@ -544,7 +592,9 @@ fn notice_storage_seal_look(game: &mut TavernGame, direction: &Direction) -> Opt
         return None;
     }
     let sub = direction.subject.to_lowercase();
-    let hit = ["panel", "seam", "wall", "storage"].iter().any(|w| sub.contains(w));
+    let hit = ["panel", "seam", "wall", "storage"]
+        .iter()
+        .any(|w| sub.contains(w));
     if !hit {
         return None;
     }
@@ -634,7 +684,9 @@ fn object_answer(game: &mut TavernGame, direction: &Direction) -> String {
     }
     if let Some(label) = interactables_for_location(&game.world)
         .into_iter()
-        .find(|label| label.to_lowercase().contains(&direction.subject) && !direction.subject.is_empty())
+        .find(|label| {
+            label.to_lowercase().contains(&direction.subject) && !direction.subject.is_empty()
+        })
     {
         return format!("Yes — {label}.");
     }
@@ -644,11 +696,7 @@ fn object_answer(game: &mut TavernGame, direction: &Direction) -> String {
     format!("No {} here.", direction.subject)
 }
 
-fn interest_label(
-    game: &TavernGame,
-    subject: &str,
-    want: SoftInterestKind,
-) -> Option<String> {
+fn interest_label(game: &TavernGame, subject: &str, want: SoftInterestKind) -> Option<String> {
     let sid = soft_play::scene_id(game.world.location);
     let scene = game.soft.scenes.get(sid)?;
     let interest = soft_play::find_interest(scene, subject)?;
@@ -685,9 +733,7 @@ fn flag_matches(flag: &SoftFlag, kind: Kind, subject: &str) -> bool {
             objectish && !subject.is_empty() && blob.contains(subject) && !creature_word(&blob)
         }
         Kind::Character => {
-            flag.kind == Some(SoftKind::Person)
-                && !subject.is_empty()
-                && blob.contains(subject)
+            flag.kind == Some(SoftKind::Person) && !subject.is_empty() && blob.contains(subject)
         }
         Kind::Place => false,
     }
@@ -729,16 +775,12 @@ async fn resolve_talk(
 ) -> Vec<GameEvent> {
     let _ = (input, llm);
     match direction.kind {
-        Kind::Place => vec![GameEvent::Narration(
-            "The room doesn't answer.".into(),
-        )],
+        Kind::Place => vec![GameEvent::Narration("The room doesn't answer.".into())],
         Kind::Object => talk_unvoiced(game, direction, "It stays silent."),
-        Kind::Creature => talk_unvoiced(
-            game,
-            direction,
-            "It stirs, but it doesn't speak.",
-        ),
-        Kind::Character => vec![GameEvent::Narration("There's no one by that name to talk to.".into())],
+        Kind::Creature => talk_unvoiced(game, direction, "It stirs, but it doesn't speak."),
+        Kind::Character => vec![GameEvent::Narration(
+            "There's no one by that name to talk to.".into(),
+        )],
     }
 }
 
@@ -769,7 +811,9 @@ fn talk_unvoiced(game: &mut TavernGame, direction: &Direction, silent: &str) -> 
     } else {
         direction.subject.clone()
     };
-    vec![GameEvent::Narration(format!("{label} isn't here to answer."))]
+    vec![GameEvent::Narration(format!(
+        "{label} isn't here to answer."
+    ))]
 }
 
 async fn resolve_act(
@@ -912,7 +956,8 @@ fn skill_for(ability: Ability, lower: &str) -> Option<Skill> {
         Ability::Wis => {
             if lower.contains("pet") || lower.contains("calm") || lower.contains("soothe") {
                 Some(Skill::AnimalHandling)
-            } else if lower.contains("notice") || lower.contains("spot") || lower.contains("search") {
+            } else if lower.contains("notice") || lower.contains("spot") || lower.contains("search")
+            {
                 Some(Skill::Perception)
             } else {
                 Some(Skill::Insight)
@@ -978,8 +1023,14 @@ mod tests {
             text.to_lowercase().contains("kitty"),
             "expected the fireplace note, got {text}"
         );
-        assert!(!text.contains("Sally"), "characters stay out of a creature answer, got {text}");
-        assert!(!text.contains("Ways out"), "room survey stays out, got {text}");
+        assert!(
+            !text.contains("Sally"),
+            "characters stay out of a creature answer, got {text}"
+        );
+        assert!(
+            !text.contains("Ways out"),
+            "room survey stays out, got {text}"
+        );
     }
 
     #[tokio::test]
@@ -999,7 +1050,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("STR"), "expected a strength check, got {text}");
+        assert!(
+            text.contains("STR"),
+            "expected a strength check, got {text}"
+        );
         assert!(text.contains("🎲"), "expected a roll, got {text}");
         assert!(
             events.iter().any(|e| matches!(
@@ -1027,7 +1081,10 @@ mod tests {
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
         let events = game
-            .handle_line("I shove the stool.", Some(&llm as &dyn hexbee_provider::LlmClient))
+            .handle_line(
+                "I shove the stool.",
+                Some(&llm as &dyn hexbee_provider::LlmClient),
+            )
             .await;
         assert!(
             events.iter().any(|e| matches!(
@@ -1078,9 +1135,7 @@ mod tests {
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
         game.world.player.has_password = false;
-        let events = game
-            .handle_line("look at the cloaked figure", None)
-            .await;
+        let events = game.handle_line("look at the cloaked figure", None).await;
         let text = events
             .iter()
             .filter_map(|e| match e {
@@ -1130,9 +1185,7 @@ mod tests {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
         game.world.player.dewr_scam_cleared = true;
-        let events = game
-            .handle_line("who is the cloaked figure", None)
-            .await;
+        let events = game.handle_line("who is the cloaked figure", None).await;
         let text = events
             .iter()
             .filter_map(|e| match e {

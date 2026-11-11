@@ -32,15 +32,64 @@ pub fn one_command_per_turn_line() -> &'static str {
 
 /// Strong move stems — token match after normalize (not NPC name lists).
 const MOVE_VERBS: &[&str] = &[
-    "look", "examine", "inspect", "watch", "survey", "search", "check",
-    "talk", "speak", "say", "tell", "ask",
-    "go", "walk", "run", "enter", "leave",
-    "shove", "push", "pull", "grab", "open", "close", "break", "smash", "lift", "climb",
-    "kick", "hit", "strike", "throw", "drag", "pet", "sit",
-    "inventory", "sheet", "help", "dict", "price",
-    "pay", "buy", "tip", "sneak", "give", "sleep", "eat", "rest", "drink",
-    "attack", "fight", "charm", "intimidate", "persuade", "convince",
-    "take", "drop", "use", "read",
+    "look",
+    "examine",
+    "inspect",
+    "watch",
+    "survey",
+    "search",
+    "check",
+    "talk",
+    "speak",
+    "say",
+    "tell",
+    "ask",
+    "go",
+    "walk",
+    "run",
+    "enter",
+    "leave",
+    "shove",
+    "push",
+    "pull",
+    "grab",
+    "open",
+    "close",
+    "break",
+    "smash",
+    "lift",
+    "climb",
+    "kick",
+    "hit",
+    "strike",
+    "throw",
+    "drag",
+    "pet",
+    "sit",
+    "inventory",
+    "sheet",
+    "help",
+    "dict",
+    "price",
+    "pay",
+    "buy",
+    "tip",
+    "sneak",
+    "give",
+    "sleep",
+    "eat",
+    "rest",
+    "drink",
+    "attack",
+    "fight",
+    "charm",
+    "intimidate",
+    "persuade",
+    "convince",
+    "take",
+    "drop",
+    "use",
+    "read",
 ];
 
 /// True when the line asks for more than one command/move. Does not fire on
@@ -86,7 +135,10 @@ fn move_verb_count(lower: &str) -> usize {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    tokens.iter().filter(|tok| MOVE_VERBS.contains(*tok)).count()
+    tokens
+        .iter()
+        .filter(|tok| MOVE_VERBS.contains(*tok))
+        .count()
 }
 
 /// Short opaque tokens with no speech/act markers — not undirected social (`hello`).
@@ -110,11 +162,53 @@ pub fn is_opaque_command(normalized: &str) -> bool {
         return false;
     }
     const MARKERS: &[&str] = &[
-        "hello", "hey", "hi ", "say", "tell", "ask", "talk", "speak", "look", "go", "pet",
-        "sit", "stand", "walk", "run", "attack", "fight", "charm", "intimidate", "persuade",
-        "inventory", "sheet", "help", "leave", "enter", "pay", "buy", "tip", "sneak", "give",
-        "sleep", "eat", "rest", "drink", "open", "close", "take", "drop", "use", "read",
-        "where", "who", "what", "how", "why", "please", "thanks",
+        "hello",
+        "hey",
+        "hi ",
+        "say",
+        "tell",
+        "ask",
+        "talk",
+        "speak",
+        "look",
+        "go",
+        "pet",
+        "sit",
+        "stand",
+        "walk",
+        "run",
+        "attack",
+        "fight",
+        "charm",
+        "intimidate",
+        "persuade",
+        "inventory",
+        "sheet",
+        "help",
+        "leave",
+        "enter",
+        "pay",
+        "buy",
+        "tip",
+        "sneak",
+        "give",
+        "sleep",
+        "eat",
+        "rest",
+        "drink",
+        "open",
+        "close",
+        "take",
+        "drop",
+        "use",
+        "read",
+        "where",
+        "who",
+        "what",
+        "how",
+        "why",
+        "please",
+        "thanks",
     ];
     if MARKERS.iter().any(|m| t.contains(m)) {
         return false;
@@ -305,12 +399,8 @@ fn spotlight_narrator_beat(world: &crate::state::WorldState) -> String {
         Some(NpcId::Dremis) => {
             "Smoke and weight still press in the room — someone waiting in the dark.".into()
         }
-        Some(NpcId::Sally) => {
-            "The hall still waits on the server's circuit between tables.".into()
-        }
-        Some(NpcId::Patron) | Some(NpcId::Goblin) => {
-            "The room holds for a breath.".into()
-        }
+        Some(NpcId::Sally) => "The hall still waits on the server's circuit between tables.".into(),
+        Some(NpcId::Patron) | Some(NpcId::Goblin) => "The room holds for a breath.".into(),
         None => "The room holds for a breath.".into(),
     }
 }
@@ -319,10 +409,7 @@ fn spotlight_narrator_beat(world: &crate::state::WorldState) -> String {
 pub fn plain_round_fact(actor: &str, raw: &str, lines: &[String]) -> String {
     let beat = lines.iter().rev().find(|line| {
         let t = line.trim_start();
-        t.starts_with('🪶')
-            || t.starts_with('🎲')
-            || t.starts_with('✅')
-            || t.starts_with('❌')
+        t.starts_with('🪶') || t.starts_with('🎲') || t.starts_with('✅') || t.starts_with('❌')
     });
     let who = if actor.eq_ignore_ascii_case("pc") {
         "the player"
@@ -420,7 +507,10 @@ mod tests {
         let fact = plain_round_fact(
             "pc",
             "I pet the kitty",
-            &["💬 🎭 Benny: \"I pet the kitty.\"".into(), "🪶 You approach the sleeping kitty by the fireplace and pet her.".into()],
+            &[
+                "💬 🎭 Benny: \"I pet the kitty.\"".into(),
+                "🪶 You approach the sleeping kitty by the fireplace and pet her.".into(),
+            ],
         );
         assert!(fact.starts_with("the player:"));
         assert!(fact.contains("sleeping kitty"));
@@ -433,10 +523,7 @@ mod tests {
     fn pending_seat_walks_the_table() {
         let seats = vec!["mira".into(), "pc".into()];
         let gone = vec!["pc".into()];
-        assert_eq!(
-            next_pending(&seats, "pc", &gone).as_deref(),
-            Some("mira")
-        );
+        assert_eq!(next_pending(&seats, "pc", &gone).as_deref(), Some("mira"));
         let gone = vec!["pc".into(), "mira".into()];
         assert!(all_gone(&seats, &gone));
     }

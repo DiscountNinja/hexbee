@@ -87,12 +87,7 @@ fn seed_from_canon(scene_id: &str, world_md: &str) -> Option<SoftScene> {
                 "stool by the hearth",
                 None,
             ));
-            interests.push(interest(
-                "bar",
-                SoftInterestKind::Object,
-                "bar",
-                None,
-            ));
+            interests.push(interest("bar", SoftInterestKind::Object, "bar", None));
             interests.push(interest(
                 "groll",
                 SoftInterestKind::Character,
@@ -153,12 +148,7 @@ fn seed_from_canon(scene_id: &str, world_md: &str) -> Option<SoftScene> {
             }
         }
         "storage_room" => {
-            interests.push(interest(
-                "crates",
-                SoftInterestKind::Object,
-                "crates",
-                None,
-            ));
+            interests.push(interest("crates", SoftInterestKind::Object, "crates", None));
         }
         _ => {}
     }
@@ -183,12 +173,7 @@ fn canon_mentions_place(scene_id: &str, lower: &str) -> bool {
     }
 }
 
-fn interest(
-    id: &str,
-    kind: SoftInterestKind,
-    label: &str,
-    r#ref: Option<&str>,
-) -> SoftInterest {
+fn interest(id: &str, kind: SoftInterestKind, label: &str, r#ref: Option<&str>) -> SoftInterest {
     SoftInterest {
         id: id.into(),
         kind,
@@ -222,10 +207,7 @@ async fn invent_scene(
     let blurb: String = world_md.chars().take(400).collect();
     let user = format!("Place id: {id}\nPlace name: {place}\nCanon blurb:\n{blurb}");
     let id = id.to_string();
-    complete_json_with_retry(llm, system, &user, 2, move |raw| {
-        parse_invented(&id, raw)
-    })
-    .await
+    complete_json_with_retry(llm, system, &user, 2, move |raw| parse_invented(&id, raw)).await
 }
 
 #[derive(Deserialize)]
@@ -306,15 +288,19 @@ pub fn find_interest<'a>(scene: &'a SoftScene, subject: &str) -> Option<&'a Soft
 }
 
 /// Match a subject against a flat interest list (epithets, ids, refs).
-pub fn find_interest_in<'a>(interests: &'a [SoftInterest], subject: &str) -> Option<&'a SoftInterest> {
+pub fn find_interest_in<'a>(
+    interests: &'a [SoftInterest],
+    subject: &str,
+) -> Option<&'a SoftInterest> {
     let subject = subject.trim().to_lowercase();
     if subject.is_empty() {
         return None;
     }
     // Exact id / ref first.
-    if let Some(hit) = interests.iter().find(|i| {
-        i.id == subject || i.r#ref.as_deref() == Some(subject.as_str())
-    }) {
+    if let Some(hit) = interests
+        .iter()
+        .find(|i| i.id == subject || i.r#ref.as_deref() == Some(subject.as_str()))
+    {
         return Some(hit);
     }
     // Phrase match — require 3+ chars so short tokens like "in"/"at" do not hit "sitting".
@@ -336,11 +322,17 @@ fn label_contains_phrase(label: &str, phrase: &str) -> bool {
         return true;
     }
     // Word-boundary-ish: every phrase token appears in order in the label tokens.
-    let needle: Vec<&str> = phrase.split_whitespace().filter(|w| !w.is_empty()).collect();
+    let needle: Vec<&str> = phrase
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .collect();
     if needle.is_empty() {
         return false;
     }
-    let hay: Vec<&str> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let hay: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     hay.windows(needle.len())
         .any(|win| win.iter().zip(needle.iter()).all(|(a, b)| a == b))
 }
@@ -516,7 +508,8 @@ mod tests {
             stats: Default::default(),
         };
         soft.upsert_entity(entity);
-        soft.dispositions.apply_delta("kitty", "pc", 5, "petted", &["pc".into()]);
+        soft.dispositions
+            .apply_delta("kitty", "pc", 5, "petted", &["pc".into()]);
         assert_eq!(soft.dispositions.score_toward("kitty", "pc"), 5);
         assert!(maybe_grant_follow(&mut soft, "kitty", "pc"));
         let e = soft.entities.values().find(|e| e.id == "kitty").unwrap();

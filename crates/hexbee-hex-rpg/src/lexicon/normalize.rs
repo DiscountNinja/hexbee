@@ -93,9 +93,6 @@ mod tests {
     #[test]
     fn strips_punctuation_and_collapses_spaces() {
         let (p, t) = table();
-        assert_eq!(
-            normalize_text("  Hey,   Gobbo!!!  ", &p, &t),
-            "hey goblin"
-        );
+        assert_eq!(normalize_text("  Hey,   Gobbo!!!  ", &p, &t), "hey goblin");
     }
 }

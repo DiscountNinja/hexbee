@@ -254,9 +254,7 @@ fn props_listed_at(world: &WorldState, depth: ObserveDepth) -> Vec<&'static str>
     props_here(world)
         .into_iter()
         .filter(|p| match p.layer {
-            PropLayer::Hidden => {
-                depth == ObserveDepth::Hidden && is_discovered(world, p.id)
-            }
+            PropLayer::Hidden => depth == ObserveDepth::Hidden && is_discovered(world, p.id),
             other => (other as u8) <= (depth as u8) && depth >= ObserveDepth::Noticeable,
         })
         .map(|p| p.label)
@@ -339,7 +337,9 @@ fn exit_mentioned(line: &str, label: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect();
     tokens.iter().any(|token| {
-        words.iter().any(|word| word == token || word.starts_with(token))
+        words
+            .iter()
+            .any(|word| word == token || word.starts_with(token))
     })
 }
 
@@ -353,9 +353,8 @@ pub fn try_discover_hidden(world: &mut WorldState, query: &str) -> Vec<&'static 
         .filter(|p| p.layer == PropLayer::Hidden && !is_discovered(world, p.id))
         .filter(|p| {
             let label = p.label.to_lowercase();
-            q.split(|c: char| !c.is_alphanumeric()).any(|w| {
-                !w.is_empty() && w.len() > 2 && label.contains(w)
-            })
+            q.split(|c: char| !c.is_alphanumeric())
+                .any(|w| !w.is_empty() && w.len() > 2 && label.contains(w))
         })
         .map(|p| (p.id, p.label))
         .collect();
@@ -403,8 +402,7 @@ fn mentions_any(lower: &str, words: &[&str]) -> bool {
 }
 
 fn word_in_text(hay: &str, word: &str) -> bool {
-    hay.split(|c: char| !c.is_alphanumeric())
-        .any(|w| w == word)
+    hay.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
 }
 
 fn is_room_question(lower: &str) -> bool {
@@ -461,7 +459,9 @@ pub fn detect_missing_entity(
         }
     }
 
-    if mentions_any(&lower, &["kitty", "kitten", "cat", "cats"]) && !scene_has_animals(world, scene, doc) {
+    if mentions_any(&lower, &["kitty", "kitten", "cat", "cats"])
+        && !scene_has_animals(world, scene, doc)
+    {
         let label = if mentions_any(&lower, &["kitty", "kitten"]) {
             "kitty"
         } else {
@@ -662,8 +662,16 @@ fn scene_snapshot_focus(lower: &str) -> SceneSnapshotFocus {
     if mentions_any(
         lower,
         &[
-            "exit", "exits", "door", "doors", "stairs", "way out", "ways out", "leave from",
-            "get out", "go out",
+            "exit",
+            "exits",
+            "door",
+            "doors",
+            "stairs",
+            "way out",
+            "ways out",
+            "leave from",
+            "get out",
+            "go out",
         ],
     ) {
         SceneSnapshotFocus::Exits
@@ -673,11 +681,7 @@ fn scene_snapshot_focus(lower: &str) -> SceneSnapshotFocus {
 }
 
 /// Store-truth room read for Query mode — depth from the observation tree.
-pub fn room_scene_snapshot(
-    lower: &str,
-    world: &WorldState,
-    scene: &SceneCoordinator,
-) -> String {
+pub fn room_scene_snapshot(lower: &str, world: &WorldState, scene: &SceneCoordinator) -> String {
     let loc = world.location.display_name();
     let people = people_here(world, scene);
     let depth = observe_depth(lower);
@@ -736,7 +740,9 @@ pub fn room_scene_snapshot(
     if hidden_props_remaining(world) > 0 && depth != ObserveDepth::Hidden {
         out.push_str("\n(Search or look for something specific to find secrets.)");
     }
-    if people.is_empty() && listed.is_empty() && (depth < ObserveDepth::Furniture || exits.is_empty())
+    if people.is_empty()
+        && listed.is_empty()
+        && (depth < ObserveDepth::Furniture || exits.is_empty())
     {
         out.push_str("\nNothing at that glance.");
     }
@@ -785,8 +791,14 @@ mod tests {
     fn stairs_in_the_hall_lead_upstairs() {
         let mut world = WorldState::default();
         world.location = Location::MainHall;
-        assert_eq!(travel_exit(&world, "go up the stairs"), Some(Location::Upstairs));
-        assert_eq!(travel_exit(&world, "move up the stairs"), Some(Location::Upstairs));
+        assert_eq!(
+            travel_exit(&world, "go up the stairs"),
+            Some(Location::Upstairs)
+        );
+        assert_eq!(
+            travel_exit(&world, "move up the stairs"),
+            Some(Location::Upstairs)
+        );
         assert!(travel_exit(&world, "go to the moon").is_none());
         let ways = ways_out(&world);
         assert!(ways.iter().any(|w| w.contains("stairs")));
@@ -814,9 +826,7 @@ mod tests {
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
         doc.discover(&mut w, &doc.soft_flags[0].id);
-        assert!(
-            detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc).is_none()
-        );
+        assert!(detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc).is_none());
     }
 
     #[test]
@@ -826,7 +836,10 @@ mod tests {
         world.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
-        assert!(detect_missing_entity("are there any animals in the tavern", &world, &scene, &doc).is_none());
+        assert!(
+            detect_missing_entity("are there any animals in the tavern", &world, &scene, &doc)
+                .is_none()
+        );
         let ans = room_presence_answer("are there any animals in the tavern", &world, &scene, &doc);
         assert_eq!(ans.as_deref(), Some("No animals here."));
     }
@@ -851,8 +864,14 @@ mod tests {
         assert!(line.contains("stools"));
         assert!(line.contains("kitchen door"));
         assert!(line.contains("stairs up"));
-        assert!(!line.contains("hearth"), "hearth is noticeable, not furniture bind, got {line}");
-        assert!(!line.contains("beams"), "fixtures stay off act bind, got {line}");
+        assert!(
+            !line.contains("hearth"),
+            "hearth is noticeable, not furniture bind, got {line}"
+        );
+        assert!(
+            !line.contains("beams"),
+            "fixtures stay off act bind, got {line}"
+        );
     }
 
     #[test]
@@ -869,7 +888,10 @@ mod tests {
         let line = look_scene_line_at(&world, observe_depth("look around, observe the room"));
         assert!(line.contains("hearth"), "got {line}");
         assert!(line.contains("woodsmoke"), "got {line}");
-        assert!(!line.contains("kitchen door"), "notice glance must not dump furniture, got {line}");
+        assert!(
+            !line.contains("kitchen door"),
+            "notice glance must not dump furniture, got {line}"
+        );
     }
 
     #[test]
@@ -879,7 +901,10 @@ mod tests {
         let line = look_scene_line_at(&world, observe_depth("look"));
         assert!(line.contains("kitchen door"), "got {line}");
         assert!(line.contains("stools"), "got {line}");
-        assert!(!line.contains("beams"), "fixtures need look closer, got {line}");
+        assert!(
+            !line.contains("beams"),
+            "fixtures need look closer, got {line}"
+        );
     }
 
     #[test]

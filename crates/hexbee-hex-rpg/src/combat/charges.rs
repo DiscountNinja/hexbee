@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::distance::{DistanceBand, SceneDistances};
-use super::gear::{quiver_draw_pool, GearDef, GearCatalog, RechargeKind};
+use super::gear::{quiver_draw_pool, GearCatalog, GearDef, RechargeKind};
 use super::proficiency::ProficiencyRank;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,11 +106,7 @@ impl InventoryCharges {
     }
 
     /// Spend one shot / charge. Returns Ok remaining.
-    pub fn spend_shot(
-        &mut self,
-        g: &GearDef,
-        prof: ProficiencyRank,
-    ) -> Result<i32, SpendError> {
+    pub fn spend_shot(&mut self, g: &GearDef, prof: ProficiencyRank) -> Result<i32, SpendError> {
         self.can_fire(g)?;
         let item = self.ensure(g);
         if g.projectile_kind() == super::gear::ProjectileKind::Arrow {
@@ -138,7 +134,11 @@ impl InventoryCharges {
     }
 
     /// Firearm or bow reload turn — refills mag or draw pool.
-    pub fn reload_turn(&mut self, g: &GearDef, prof: ProficiencyRank) -> Result<String, SpendError> {
+    pub fn reload_turn(
+        &mut self,
+        g: &GearDef,
+        prof: ProficiencyRank,
+    ) -> Result<String, SpendError> {
         if g.projectile_kind() == super::gear::ProjectileKind::Arrow {
             let item = self.ensure(g);
             let pool = quiver_draw_pool(prof) as i32;
@@ -158,14 +158,21 @@ impl InventoryCharges {
         }
         // Magazine reload from portable mag reagent if required.
         if g.recharge.kind == RechargeKind::PortableMag && !g.recharge.requires.is_empty() {
-            let n = self.reagents.get(&g.recharge.requires).copied().unwrap_or(0);
+            let n = self
+                .reagents
+                .get(&g.recharge.requires)
+                .copied()
+                .unwrap_or(0);
             if n <= 0 {
                 return Err(SpendError::RechargeBlocked(format!(
                     "Need {} to reload.",
                     g.recharge.requires
                 )));
             }
-            *self.reagents.entry(g.recharge.requires.clone()).or_insert(0) -= 1;
+            *self
+                .reagents
+                .entry(g.recharge.requires.clone())
+                .or_insert(0) -= 1;
         }
         let cap = g.mag_capacity();
         let id = g.id.clone();
@@ -185,9 +192,7 @@ impl InventoryCharges {
     ) -> Result<String, SpendError> {
         let _ = catalog;
         match g.recharge.kind {
-            RechargeKind::None => Err(SpendError::RechargeBlocked(
-                "No recharge method.".into(),
-            )),
+            RechargeKind::None => Err(SpendError::RechargeBlocked("No recharge method.".into())),
             RechargeKind::PortableMag => self.reload_turn(g, ProficiencyRank::Trained),
             RechargeKind::EnchantedTable => {
                 let tag = if g.recharge.requires.is_empty() {
@@ -239,11 +244,17 @@ mod tests {
     use crate::combat::gear::builtin_gear;
 
     fn bow() -> GearDef {
-        builtin_gear().into_iter().find(|g| g.id == "short_bow").unwrap()
+        builtin_gear()
+            .into_iter()
+            .find(|g| g.id == "short_bow")
+            .unwrap()
     }
 
     fn pistol() -> GearDef {
-        builtin_gear().into_iter().find(|g| g.id == "m1911").unwrap()
+        builtin_gear()
+            .into_iter()
+            .find(|g| g.id == "m1911")
+            .unwrap()
     }
 
     #[test]

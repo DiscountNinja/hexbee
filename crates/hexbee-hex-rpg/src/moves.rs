@@ -1,8 +1,8 @@
 //! Off-book generic social moves — situation knobs only; never canon.
 
 use crate::scene::TalkFocus;
-use crate::worlds::{SituationFlag, SituationKnob};
 use crate::state::WorldState;
+use crate::worlds::{SituationFlag, SituationKnob};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenericOutcome {
@@ -32,9 +32,13 @@ impl GenericOutcome {
 
     pub fn npc_fallback(self, success: bool) -> String {
         match (self, success) {
-            (Self::Warmer, true) => "*a grudging smile* \"Fine — you've got a way with words.\"".into(),
+            (Self::Warmer, true) => {
+                "*a grudging smile* \"Fine — you've got a way with words.\"".into()
+            }
             (Self::Colder, false) => "*eyes harden* \"Watch yourself.\"".into(),
-            (Self::Alert, false) => "*hand drifts toward a weapon* \"I don't like your tone.\"".into(),
+            (Self::Alert, false) => {
+                "*hand drifts toward a weapon* \"I don't like your tone.\"".into()
+            }
             (Self::MayStay, true) => "*shrugs* \"Stay. For now.\"".into(),
             (Self::AskedToLeave, false) => "*jerks chin at the door* \"Out.\"".into(),
             _ => "*considers you* \"Hmm.\"".into(),

@@ -154,6 +154,8 @@ pub fn ensure_llm_or_exit(kernel: &mut Kernel, llm: &DualOllamaClient, _editor: 
                 GateCommand::Cancel => {
                     stop.store(true, Ordering::SeqCst);
                     kernel.save_if_dirty();
+                    eprintln!("Stopping models…");
+                    llm.unload_models_blocking();
                     eprintln!("👋 Bye.");
                     std::process::exit(0);
                 }
@@ -165,6 +167,8 @@ pub fn ensure_llm_or_exit(kernel: &mut Kernel, llm: &DualOllamaClient, _editor: 
             Err(RecvTimeoutError::Disconnected) => {
                 stop.store(true, Ordering::SeqCst);
                 kernel.save_if_dirty();
+                eprintln!("Stopping models…");
+                llm.unload_models_blocking();
                 eprintln!("👋 Bye.");
                 std::process::exit(0);
             }

@@ -1,5 +1,5 @@
-use crate::state::{Location, NpcId};
 use crate::organs::ActionTag;
+use crate::state::{Location, NpcId};
 
 /// Player commands understood by the keyword parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +98,10 @@ pub fn parse_action(input: &str) -> PlayerAction {
             return PlayerAction::Go(loc);
         }
     }
-    if matches_any(&joined, &["enter", "enter tavern", "go in", "go inside", "head inside"]) {
+    if matches_any(
+        &joined,
+        &["enter", "enter tavern", "go in", "go inside", "head inside"],
+    ) {
         return PlayerAction::Go(Location::MainHall);
     }
     if let Some(loc) = Location::parse(&joined) {
@@ -137,12 +140,13 @@ pub fn parse_action(input: &str) -> PlayerAction {
     if joined.contains("buy food")
         || joined.contains("order food")
         || joined == "food"
-        || joined.split_whitespace().any(|w| w == "eat" || w == "food" || w == "hungry")
+        || joined
+            .split_whitespace()
+            .any(|w| w == "eat" || w == "food" || w == "hungry")
     {
         return PlayerAction::BuyFood;
     }
-    if joined.contains("sleep") || joined.contains("rent room") || joined.contains("rent a room")
-    {
+    if joined.contains("sleep") || joined.contains("rent room") || joined.contains("rent a room") {
         return PlayerAction::Sleep;
     }
     if joined.contains("tip sally") || joined == "tip" || joined.starts_with("tip ") {
@@ -269,7 +273,10 @@ mod tests {
         assert_eq!(parse_action("leave tavern"), PlayerAction::Leave);
         assert_eq!(parse_action("charm sally"), PlayerAction::CharmSally);
         assert_eq!(parse_action("enter"), PlayerAction::Go(Location::MainHall));
-        assert_eq!(parse_action("go outside"), PlayerAction::Go(Location::Outside));
+        assert_eq!(
+            parse_action("go outside"),
+            PlayerAction::Go(Location::Outside)
+        );
         assert_eq!(parse_action("pay"), PlayerAction::PayScam);
         assert_eq!(parse_action("refuse"), PlayerAction::CallOutScam);
         assert!(parse_action("I politely decline your ridiculous fee").is_unknown());

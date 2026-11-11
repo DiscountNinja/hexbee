@@ -50,7 +50,14 @@ mod tests {
     fn warpick_scars_floor() {
         let mut soft = SoftSave::default();
         let mut log = RoundLog::default();
-        maybe_scar_structure(&mut soft, "main_hall", "floor", Weapon::WarPick, 8, &mut log);
+        maybe_scar_structure(
+            &mut soft,
+            "main_hall",
+            "floor",
+            Weapon::WarPick,
+            8,
+            &mut log,
+        );
         assert!(soft.get_entity("main_hall", "floor").is_some());
     }
 }

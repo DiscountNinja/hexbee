@@ -187,9 +187,7 @@ impl WorldDoc {
     }
 
     pub fn at_location(&self, loc: Location) -> impl Iterator<Item = &SoftFlag> {
-        self.soft_flags
-            .iter()
-            .filter(move |f| f.location == loc)
+        self.soft_flags.iter().filter(move |f| f.location == loc)
     }
 
     pub fn is_discovered(&self, world: &WorldState, id: &str) -> bool {
@@ -197,9 +195,7 @@ impl WorldDoc {
     }
 
     pub fn discover(&self, world: &mut WorldState, id: &str) {
-        if self.soft_flags.iter().any(|f| f.id == id)
-            && !self.is_discovered(world, id)
-        {
+        if self.soft_flags.iter().any(|f| f.id == id) && !self.is_discovered(world, id) {
             world.discovered_soft.push(id.to_string());
         }
     }
@@ -380,7 +376,10 @@ fn parse_yaml_world(raw: &str) -> Option<WorldDoc> {
 }
 
 fn stake_or_none(stake: &SoftStake) -> Option<SoftStake> {
-    if stake.attitude.is_none() && stake.heat.is_none() && stake.price.is_none() && stake.dc.is_none()
+    if stake.attitude.is_none()
+        && stake.heat.is_none()
+        && stake.price.is_none()
+        && stake.dc.is_none()
     {
         None
     } else {
@@ -593,7 +592,9 @@ fn significant_tokens(s: &str) -> Vec<String> {
 fn overlap_score(query: &str, flag_text: &str) -> usize {
     let q = significant_tokens(query);
     let f = significant_tokens(flag_text);
-    q.iter().filter(|w| f.iter().any(|t| t == *w || t.contains(w.as_str()))).count()
+    q.iter()
+        .filter(|w| f.iter().any(|t| t == *w || t.contains(w.as_str())))
+        .count()
 }
 
 fn query_matches_flag(query: &str, flag_text: &str) -> bool {
@@ -633,8 +634,7 @@ fn mentions_animal(text: &str) -> bool {
 }
 
 fn word_in_text(hay: &str, word: &str) -> bool {
-    hay.split(|c: char| !c.is_alphanumeric())
-        .any(|w| w == word)
+    hay.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
 }
 
 fn npc_requirement_met(flag: &SoftFlag, world: &WorldState, _scene: &SceneCoordinator) -> bool {
@@ -746,9 +746,7 @@ mod tests {
 
     #[test]
     fn ignores_lines_without_location_prefix() {
-        let doc = WorldDoc::parse(
-            "## Soft flags\n- There's a sleeping kitty by the fireplace\n",
-        );
+        let doc = WorldDoc::parse("## Soft flags\n- There's a sleeping kitty by the fireplace\n");
         assert!(doc.soft_flags.is_empty());
     }
 
@@ -803,7 +801,10 @@ mod tests {
         assert_eq!(ok.kind, Some(SoftKind::Animal));
         assert!(doc.take_dirty());
         let again = WorldDoc::parse(&doc.to_yaml());
-        assert!(again.cast_at(Location::MainHall).iter().any(|f| f.name.as_deref() == Some("Moth")));
+        assert!(again
+            .cast_at(Location::MainHall)
+            .iter()
+            .any(|f| f.name.as_deref() == Some("Moth")));
     }
 
     #[test]

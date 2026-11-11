@@ -214,10 +214,8 @@ impl Lexicon {
             "Runtime aliases: alias add <word> <kind>.<id>  (existing ids only)".into(),
             String::new(),
         ];
-        let mut sections: Vec<(LexiconKind, Vec<String>)> = LexiconKind::ALL
-            .iter()
-            .map(|k| (*k, Vec::new()))
-            .collect();
+        let mut sections: Vec<(LexiconKind, Vec<String>)> =
+            LexiconKind::ALL.iter().map(|k| (*k, Vec::new())).collect();
         for entry in self.entries() {
             if let Some(sec) = sections.iter_mut().find(|(k, _)| *k == entry.kind) {
                 let tag = if entry.runtime { " [runtime]" } else { "" };

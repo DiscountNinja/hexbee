@@ -212,7 +212,9 @@ impl SceneCoordinator {
     /// Goblin at the door is Dewr when he's present.
     pub fn canonicalize_npc(world: &WorldState, id: NpcId) -> NpcId {
         match id {
-            NpcId::Goblin if world.dewr.alive && Self::visible_npcs(world).contains(&NpcId::Dewr) => {
+            NpcId::Goblin
+                if world.dewr.alive && Self::visible_npcs(world).contains(&NpcId::Dewr) =>
+            {
                 NpcId::Dewr
             }
             other => other,
@@ -631,7 +633,9 @@ impl SceneCoordinator {
                 Location::Outside => "the street running away from the tavern door",
                 Location::MainHall => "the tavern door out to the street",
                 Location::StorageRoom => "the seam back toward the hall",
-                Location::Kitchen | Location::Upstairs => "the way back to the hall, and the door beyond it",
+                Location::Kitchen | Location::Upstairs => {
+                    "the way back to the hall, and the door beyond it"
+                }
             };
         }
         if world.location == Location::Outside && world.dewr.alive && !player.dewr_scam_cleared {
@@ -647,8 +651,12 @@ impl SceneCoordinator {
                 {
                     "the cloaked figure sitting apart from the noise"
                 }
-                Location::MainHall => "a panel on the far wall that sits a little proud of the others",
-                Location::Kitchen => "the doorway back to the hall, where the noise thins in one corner",
+                Location::MainHall => {
+                    "a panel on the far wall that sits a little proud of the others"
+                }
+                Location::Kitchen => {
+                    "the doorway back to the hall, where the noise thins in one corner"
+                }
                 Location::Upstairs => "the stairs down toward the quieter corner of the hall",
                 Location::StorageRoom => "the wall that would not give on the way in",
             };

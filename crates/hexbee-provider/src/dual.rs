@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::ollama::OllamaClient;
 use crate::traits::{BoxFuture, LlmClient, LlmResult, LlmStatus};
@@ -52,14 +52,71 @@ impl DualOllamaClient {
     pub fn dialog_model(&self) -> &str {
         self.dialog.model()
     }
+
+    /// Load the fast JSON / interpreter model into Ollama memory.
+    pub async fn warm_classify(&self) -> LlmResult<()> {
+        match self.classify.warm().await {
+            Ok(_) => {
+                info!(model = %self.classify.model(), "interpreter model ready");
+                Ok(())
+            }
+            Err(e) => {
+                warn!(model = %self.classify.model(), error = %e, "interpreter warm failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Load the narrator / speech / path model into Ollama memory.
+    pub async fn warm_dialog(&self) -> LlmResult<()> {
+        if self.classify.model() == self.dialog.model() {
+            return Ok(());
+        }
+        if !self.dialog_ok.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match self.dialog.warm().await {
+            Ok(_) => {
+                info!(model = %self.dialog.model(), "narrator model ready");
+                Ok(())
+            }
+            Err(e) => {
+                warn!(model = %self.dialog.model(), error = %e, "narrator warm failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Unload classify and dialog models from Ollama.
+    pub async fn unload_models(&self) {
+        let _ = self.classify.unload().await;
+        if self.classify.model() != self.dialog.model() {
+            let _ = self.dialog.unload().await;
+        }
+    }
+
+    /// Sync unload for Ctrl-C / quit paths that cannot `.await`.
+    pub fn unload_models_blocking(&self) {
+        let llm = self.clone();
+        let run = || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match rt {
+                Ok(rt) => rt.block_on(llm.unload_models()),
+                Err(e) => warn!(error = %e, "could not build runtime to unload models"),
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(run);
+        } else {
+            run();
+        }
+    }
 }
 
 impl LlmClient for DualOllamaClient {
-    fn complete<'a>(
-        &'a self,
-        system: &'a str,
-        user: &'a str,
-    ) -> BoxFuture<'a, LlmResult<String>> {
+    fn complete<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, LlmResult<String>> {
         self.classify.complete(system, user)
     }
 
@@ -77,6 +134,10 @@ impl LlmClient for DualOllamaClient {
         } else {
             &self.classify
         }
+    }
+
+    fn model_id(&self) -> &str {
+        self.classify.model()
     }
 
     fn probe<'a>(&'a self) -> BoxFuture<'a, LlmStatus> {
@@ -119,6 +180,8 @@ mod tests {
         let dual = DualOllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b", "qwen2.5:7b");
         assert_eq!(dual.classify_model(), "qwen2.5:0.5b");
         assert_eq!(dual.dialog_model(), "qwen2.5:7b");
+        assert_eq!(dual.model_id(), "qwen2.5:0.5b");
+        assert_eq!(dual.dialog().model_id(), "qwen2.5:7b");
         assert_eq!(paint_model(&dual), "qwen2.5:7b");
         assert_eq!(DIALOG_NUM_PREDICT, 768);
     }
@@ -128,8 +191,7 @@ mod tests {
         let dual = DualOllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b", "qwen2.5:7b");
         dual.dialog_ok.store(false, Ordering::Relaxed);
         assert_eq!(paint_model(&dual), "qwen2.5:0.5b");
-        // dialog() must not panic and must return a usable client ref.
-        let _ = dual.dialog();
+        assert_eq!(dual.dialog().model_id(), "qwen2.5:0.5b");
     }
 
     #[test]

@@ -44,7 +44,6 @@ impl DirectorOrgan {
             return Some(TalkFocus::Quest(*id));
         }
         let amb = scene.ambient_here(world.location);
-        amb.first()
-            .map(|a| TalkFocus::Ambient(a.id.clone()))
+        amb.first().map(|a| TalkFocus::Ambient(a.id.clone()))
     }
 }

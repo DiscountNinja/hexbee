@@ -131,11 +131,7 @@ impl SceneDistances {
         if let Some(b) = self.pairwise.get(&key).copied() {
             return b;
         }
-        if let Some(b) = self
-            .from
-            .get(from)
-            .and_then(|m| m.get(to).copied())
-        {
+        if let Some(b) = self.from.get(from).and_then(|m| m.get(to).copied()) {
             return b;
         }
         // Infer from room-center bands when no explicit edge (max ≈ separation).
@@ -162,10 +158,7 @@ impl SceneDistances {
     }
 
     pub fn center_of(&self, actor: &str) -> DistanceBand {
-        self.center
-            .get(actor)
-            .copied()
-            .unwrap_or(DistanceBand::Mid)
+        self.center.get(actor).copied().unwrap_or(DistanceBand::Mid)
     }
 
     /// Lazy pairwise fill when two far-from-center actors interact (melee/grapple).
@@ -210,8 +203,7 @@ impl SceneDistances {
 
     pub fn constricts_long(&self, actor: &str) -> bool {
         self.prop_tags.iter().any(|(prop, tags)| {
-            tags.iter().any(|t| t == "constrict_long")
-                && self.get(actor, prop).touch_ok()
+            tags.iter().any(|t| t == "constrict_long") && self.get(actor, prop).touch_ok()
         })
     }
 }

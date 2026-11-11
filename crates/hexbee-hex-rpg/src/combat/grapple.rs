@@ -23,11 +23,12 @@ pub fn resolve_grapple<R: Rng>(
     log: &mut RoundLog,
     rng: &mut R,
 ) -> GrappleOutcome {
-    let size_mod = attacker.effective_size().advantage_over(defender.effective_size()) * 2;
-    let atk = rng.gen_range(1..=20)
-        + ability_mod(attacker.str)
-        + athletics_prof.roll(rng)
-        + size_mod;
+    let size_mod = attacker
+        .effective_size()
+        .advantage_over(defender.effective_size())
+        * 2;
+    let atk =
+        rng.gen_range(1..=20) + ability_mod(attacker.str) + athletics_prof.roll(rng) + size_mod;
     let def = 10
         + ability_mod(defender.str).max(ability_mod(defender.dex))
         + defender.proficiency.roll(rng);

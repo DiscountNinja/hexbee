@@ -105,7 +105,11 @@ fn role_weights(npc: NpcId, stance: &ActorStance, marks_here: &[String]) -> Vec<
             w.push((Activity::Move, 2));
         }
     }
-    if marks_here.iter().any(|m| m == "dirty" || m == "broken_chair") && matches!(npc, NpcId::Sally) {
+    if marks_here
+        .iter()
+        .any(|m| m == "dirty" || m == "broken_chair")
+        && matches!(npc, NpcId::Sally)
+    {
         w.push((Activity::Clean, 6));
     }
     w
@@ -159,11 +163,7 @@ pub fn home_for(npc: NpcId) -> Location {
 }
 
 /// Advance one NPC: pick activity, maybe move. Returns a delta when scene changes.
-pub fn tick_npc(
-    world: &mut WorldState,
-    npc: NpcId,
-    rng: &mut impl Rng,
-) -> Option<PresenceDelta> {
+pub fn tick_npc(world: &mut WorldState, npc: NpcId, rng: &mut impl Rng) -> Option<PresenceDelta> {
     let (scene, stance, alive) = {
         let rt = world.npc_mut(npc)?;
         if !rt.alive {
@@ -258,12 +258,7 @@ pub fn maybe_grant_quest_follow(world: &mut WorldState, npc: NpcId) -> bool {
 
 /// Tick all living quest NPCs once. Returns presence deltas (moves).
 pub fn tick_all_quest_npcs(world: &mut WorldState, rng: &mut impl Rng) -> Vec<PresenceDelta> {
-    let ids = [
-        NpcId::Dewr,
-        NpcId::Sally,
-        NpcId::Groll,
-        NpcId::Dremis,
-    ];
+    let ids = [NpcId::Dewr, NpcId::Sally, NpcId::Groll, NpcId::Dremis];
     let mut out = Vec::new();
     for id in ids {
         if let Some(d) = tick_npc(world, id, rng) {
@@ -276,8 +271,8 @@ pub fn tick_all_quest_npcs(world: &mut WorldState, rng: &mut impl Rng) -> Vec<Pr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     #[test]
     fn sally_can_leave_hall_on_serve() {
@@ -316,10 +311,12 @@ mod tests {
         let mut world = WorldState::default();
         world.ensure_presence();
         assert!(!maybe_grant_quest_follow(&mut world, NpcId::Sally));
-        world.situation.apply(crate::worlds::SituationKnob::Attitude {
-            npc: "sally".into(),
-            delta: 2,
-        });
+        world
+            .situation
+            .apply(crate::worlds::SituationKnob::Attitude {
+                npc: "sally".into(),
+                delta: 2,
+            });
         assert!(maybe_grant_quest_follow(&mut world, NpcId::Sally));
         assert!(world.sally.stance.follow_pc);
     }

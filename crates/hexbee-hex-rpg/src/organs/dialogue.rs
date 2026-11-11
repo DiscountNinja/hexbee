@@ -6,10 +6,10 @@
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use hexbee_provider::LlmClient;
 use hexbee_provider::{
     complete_json_with_retry, complete_json_with_retry_nudge, DEFAULT_JSON_ATTEMPTS,
 };
-use hexbee_provider::LlmClient;
 
 /// Hard ceiling after accept — room for multi-paragraph Narrator / Actor prose.
 const MAX_LINE_CHARS: usize = 6000;
@@ -136,7 +136,8 @@ fn template_line(req: &DialogueRequest) -> String {
             || say.contains("hungry")
             || say.contains("thirsty")
         {
-            "*taps the board* \"Stew, bread, and ale — kitchen door if you want a hot plate.\"".into()
+            "*taps the board* \"Stew, bread, and ale — kitchen door if you want a hot plate.\""
+                .into()
         } else {
             "*wipes a mug, eyes bright* \"Welcome in. Tips keep the ale flowing.\"".into()
         }
@@ -149,14 +150,13 @@ fn template_line(req: &DialogueRequest) -> String {
         {
             "*cloak shifts* \"You found the seam. Ask about that — carefully.\"".into()
         } else {
-            "*cloak shifts, voice low* \"Come back when you've got something worth my ears.\"".into()
+            "*cloak shifts, voice low* \"Come back when you've got something worth my ears.\""
+                .into()
         }
     } else if name.contains("dremis") {
         "*smoke curls; eyes burn* \"Speak carefully.\"".into()
     } else {
-        format!(
-            "*looks you over* \"Evenin'. Don't mind me.\"",
-        )
+        format!("*looks you over* \"Evenin'. Don't mind me.\"",)
     }
 }
 
@@ -192,9 +192,13 @@ pub fn template_scene_transition(req: &SceneTransitionRequest) -> String {
         ("main hall", "outside the tavern") => {
             "You step back out into the muddy street and the bite of open air.".into()
         }
-        ("main hall", "kitchen") => "You duck through the kitchen door, heat and stew-smell ahead.".into(),
+        ("main hall", "kitchen") => {
+            "You duck through the kitchen door, heat and stew-smell ahead.".into()
+        }
         ("kitchen", "main hall") => "You carry the kitchen's heat back into the noisy hall.".into(),
-        ("main hall", "upstairs") => "You climb the narrow stairs to the rented rooms above.".into(),
+        ("main hall", "upstairs") => {
+            "You climb the narrow stairs to the rented rooms above.".into()
+        }
         ("upstairs", "main hall") => "You descend the stairs into the hall's smoky bustle.".into(),
         ("main hall", "storage room") | ("main hall", "storage") => {
             "A hidden seam in the wall gives way; you slip into a cramped back room.".into()
@@ -206,29 +210,53 @@ pub fn template_scene_transition(req: &SceneTransitionRequest) -> String {
     }
 }
 
+/// Observed near-synonyms for the paint payload. Canonical ask stays `line`.
+/// The program maps these before validation; do not list them in the prompt.
+const LINE_FIELD_ALIASES: &[&str] =
+    &["line", "scene", "description", "response", "key_line"];
+
+/// Recover the spoken / narrated string from an organ reply.
+///
+/// JSON must be an object with exactly one of [`LINE_FIELD_ALIASES`] as a
+/// non-empty string, and no other keys. Plain text (no leading `{`) is kept
+/// as a legacy fallback for models that skip JSON entirely.
 fn parse_line(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}') {
-            #[derive(Deserialize)]
-            struct Raw {
-                line: String,
-            }
-            if let Ok(raw) = serde_json::from_str::<Raw>(&trimmed[start..=end]) {
-                let line = raw.line.trim().to_string();
-                if !line.is_empty() {
-                    return Some(line);
-                }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
+                return line_from_object(&v);
             }
         }
+        return None;
     }
-    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+    if !trimmed.is_empty() {
         let cleaned = trimmed.lines().collect::<Vec<_>>().join(" ");
         if !cleaned.is_empty() {
             return Some(cleaned);
         }
     }
     None
+}
+
+fn line_from_object(v: &serde_json::Value) -> Option<String> {
+    let obj = v.as_object()?;
+    let mut found: Option<String> = None;
+    for (key, val) in obj {
+        if LINE_FIELD_ALIASES.contains(&key.as_str()) {
+            if found.is_some() {
+                return None;
+            }
+            let s = val.as_str()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            found = Some(s.to_string());
+        } else {
+            return None;
+        }
+    }
+    found
 }
 
 /// Engine fact bundles (`snake_case=true; …`) — tiny models regurgitate these from the prompt.
@@ -307,7 +335,9 @@ fn relay_speaker_mismatch(line: &str, npc_name: &str) -> bool {
     {
         return false;
     }
-    let rest = rest.trim().trim_matches(|c: char| c == '"' || c == '\'' || c == '“' || c == '”');
+    let rest = rest
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '“' || c == '”');
     !rest.is_empty() && rest.len() >= 3
 }
 
@@ -546,7 +576,9 @@ pub fn invents_absent_cast(out_lower: &str, cast_names: &[&str]) -> bool {
         .filter(|s| !s.is_empty())
         .collect();
     for npc in QUEST {
-        let here = present.iter().any(|p| p == *npc || p.starts_with(npc) || p.contains(npc));
+        let here = present
+            .iter()
+            .any(|p| p == *npc || p.starts_with(npc) || p.contains(npc));
         if here {
             continue;
         }
@@ -782,9 +814,37 @@ pub fn looks_like_cast_roster(line: &str) -> bool {
         return false;
     }
     const VERBS: &[&str] = &[
-        "you", "pet", "lean", "leans", "purr", "purrs", "approach", "approaches", "reach",
-        "reaches", "touch", "touches", "stroke", "strokes", "warm", "hand", "the", "a", "an",
-        "into", "your", "with", "from", "and", "to", "of", "in", "on", "at", "is", "are",
+        "you",
+        "pet",
+        "lean",
+        "leans",
+        "purr",
+        "purrs",
+        "approach",
+        "approaches",
+        "reach",
+        "reaches",
+        "touch",
+        "touches",
+        "stroke",
+        "strokes",
+        "warm",
+        "hand",
+        "the",
+        "a",
+        "an",
+        "into",
+        "your",
+        "with",
+        "from",
+        "and",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "is",
+        "are",
     ];
     // Roster lines are mostly tokens/names separated by commas, few verbs/prose.
     let content: Vec<&str> = words
@@ -803,9 +863,26 @@ pub fn looks_like_cast_roster(line: &str) -> bool {
         .filter(|w| {
             matches!(
                 w.trim_matches(|c: char| !c.is_alphanumeric()),
-                "pet" | "pets" | "lean" | "leans" | "purr" | "purrs" | "approach" | "approaches"
-                    | "touch" | "touches" | "stroke" | "strokes" | "nuzzle" | "nuzzles"
-                    | "walk" | "walks" | "stand" | "stands" | "sit" | "sits"
+                "pet"
+                    | "pets"
+                    | "lean"
+                    | "leans"
+                    | "purr"
+                    | "purrs"
+                    | "approach"
+                    | "approaches"
+                    | "touch"
+                    | "touches"
+                    | "stroke"
+                    | "strokes"
+                    | "nuzzle"
+                    | "nuzzles"
+                    | "walk"
+                    | "walks"
+                    | "stand"
+                    | "stands"
+                    | "sit"
+                    | "sits"
             )
         })
         .count();
@@ -1095,10 +1172,7 @@ Never start with Loc/Memory/Player/Present/POV. Return ONLY JSON with key line (
 }
 
 /// Narrate what is here now.
-pub async fn generate_scene_narration(
-    llm: &dyn LlmClient,
-    req: &SceneRequest,
-) -> DialogueResponse {
+pub async fn generate_scene_narration(llm: &dyn LlmClient, req: &SceneRequest) -> DialogueResponse {
     let llm = llm.dialog();
     let tags = short_tags(&req.visible_cards, 12);
     let facts = short_facts(&req.visible_facts, 12);
@@ -1180,9 +1254,10 @@ pub async fn generate_action_narration(
     } else {
         req.player_name.trim()
     };
-    let dressed = req.locked_outcome.iter().any(|o| {
-        o.starts_with("soft_interact") || o.starts_with("soft_discovered")
-    });
+    let dressed = req
+        .locked_outcome
+        .iter()
+        .any(|o| o.starts_with("soft_interact") || o.starts_with("soft_discovered"));
     let budget = if rich || dressed {
         "Second person (\"You…\"). Write a full beat: what they do, how the thing and room respond, who is nearby. A paragraph or two is welcome."
     } else {
@@ -1289,7 +1364,8 @@ mod tests {
 
     #[tokio::test]
     async fn dialogue_rejects_fact_dump_regurgitation() {
-        let facts = "cloaked_patron_in_corner=true; dewr_inside_near_door=true; kitchen_door_visible=true";
+        let facts =
+            "cloaked_patron_in_corner=true; dewr_inside_near_door=true; kitchen_door_visible=true";
         let llm = FakeLlm::new([format!(r#"{{"line":"{facts}"}}"#)]);
         let resp = generate_npc_line(
             &llm,
@@ -1420,7 +1496,9 @@ mod tests {
 
     #[tokio::test]
     async fn action_narration_rejects_npc_dialogue() {
-        let llm = FakeLlm::new([r#"{"line":"You try to talk to Sally. She said, 'Do you have any wares?'}"}"#]);
+        let llm = FakeLlm::new([
+            r#"{"line":"You try to talk to Sally. She said, 'Do you have any wares?'}"}"#,
+        ]);
         let req = ActionNarrationRequest {
             action_card: "Player asks Sally about the menu.".into(),
             locked_outcome: vec![],
@@ -1471,7 +1549,10 @@ mod tests {
 
     #[test]
     fn wrong_speaker_detects_unquoted_relay() {
-        assert!(looks_like_wrong_speaker_relay("Jules: Hey Groll, What's new?", "Groll"));
+        assert!(looks_like_wrong_speaker_relay(
+            "Jules: Hey Groll, What's new?",
+            "Groll"
+        ));
         assert!(looks_like_wrong_speaker_relay(
             r#""Jules: Hey Groll, What's new?""#,
             "Groll",
@@ -1486,7 +1567,10 @@ mod tests {
     fn sanitize_rejects_fact_dump() {
         let facts = "Cloaked_patron_in_corner=true; dewr_inside_near_door=true; kitchen_door_visible=true; stairs_up_visible=true";
         assert!(looks_like_fact_dump(facts));
-        assert_eq!(accept_narration_with_cast(facts, &[facts], &["Groll"]), None);
+        assert_eq!(
+            accept_narration_with_cast(facts, &[facts], &["Groll"]),
+            None
+        );
     }
 
     #[test]
@@ -1494,7 +1578,11 @@ mod tests {
         let bad = "The traveler took a deep breath, looking at the lantern light outside the tavern. He had a feeling that he had been caught and would have to face the consequences.";
         assert!(looks_like_visitor_pov_narration(&bad.to_lowercase()));
         assert_eq!(
-            accept_narration_with_cast(bad, &["Last chance runt, out of the way or bleed."], &["Dewr"]),
+            accept_narration_with_cast(
+                bad,
+                &["Last chance runt, out of the way or bleed."],
+                &["Dewr"]
+            ),
             None
         );
         assert!(accept_banter_with_cast(bad, &[], &["Dewr"]).is_none());
@@ -1504,10 +1592,7 @@ mod tests {
     fn accept_rejects_player_threat_echo() {
         let player = "Out of the way, punk. You're going to get hurt.";
         let echo = "You're going to get hurt. You're going to get hurt.";
-        assert_eq!(
-            accept_narration_with_cast(echo, &[player], &["Dewr"]),
-            None
-        );
+        assert_eq!(accept_narration_with_cast(echo, &[player], &["Dewr"]), None);
     }
 
     #[test]
@@ -1525,9 +1610,33 @@ mod tests {
     fn accept_preserves_paragraph_breaks() {
         let multi = "You step into warm air and woodsmoke.\n\nThe bar lanterns pool gold on the floorboards.";
         let out = accept_narrator_narration(multi, &[], &[]).unwrap();
-        assert!(out.contains('\n'), "paragraphs must survive accept, got {out:?}");
+        assert!(
+            out.contains('\n'),
+            "paragraphs must survive accept, got {out:?}"
+        );
         assert!(out.contains("woodsmoke"));
         assert!(out.contains("lanterns"));
+    }
+
+    #[test]
+    fn parse_line_accepts_documented_aliases() {
+        for key in ["line", "scene", "description", "response", "key_line"] {
+            let raw = format!(r#"{{"{key}":"You take in the smoky hall."}}"#);
+            assert_eq!(
+                parse_line(&raw).as_deref(),
+                Some("You take in the smoky hall."),
+                "alias {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_line_rejects_multiple_aliases_or_extra_keys() {
+        assert!(parse_line(r#"{"line":"a","scene":"b"}"#).is_none());
+        assert!(parse_line(r#"{"scene":"You enter.","confidence":0.9}"#).is_none());
+        assert!(parse_line(r#"{"text":"You enter."}"#).is_none());
+        assert!(parse_line(r#"{"line":""}"#).is_none());
+        assert!(parse_line(r#"{"line":42}"#).is_none());
     }
 
     #[test]
@@ -1571,10 +1680,7 @@ mod tests {
             sanitize_narration(player, &[player], "Dewr snarls."),
             "Dewr snarls."
         );
-        assert_eq!(
-            sanitize_narration("...", &[], "fallback"),
-            "fallback"
-        );
+        assert_eq!(sanitize_narration("...", &[], "fallback"), "fallback");
         assert_eq!(
             sanitize_narration(
                 r#"*does something* "says this""#,
@@ -1583,10 +1689,7 @@ mod tests {
             ),
             r#"*smirks* "Pay up.""#
         );
-        assert_eq!(
-            sanitize_narration("Present:", &[], "fallback"),
-            "fallback"
-        );
+        assert_eq!(sanitize_narration("Present:", &[], "fallback"), "fallback");
         assert_eq!(
             sanitize_narration("Traveler: (looks around)", &[], "fallback"),
             "fallback"
@@ -1682,11 +1785,7 @@ mod tests {
     fn sanitize_rejects_none_placeholder() {
         assert_eq!(accept_narration_with_cast("(none)", &[], &["Dewr"]), None);
         assert_eq!(
-            accept_narration_with_cast(
-                "Jules, you set atmosphere at the main hall",
-                &[],
-                &[]
-            ),
+            accept_narration_with_cast("Jules, you set atmosphere at the main hall", &[], &[]),
             None
         );
     }
@@ -1697,9 +1796,8 @@ mod tests {
         assert!(npc_mirrors_action(&line.to_lowercase(), &["Dewr"]));
         assert_eq!(accept_narration_with_cast(line, &[], &["Dewr"]), None);
         assert_eq!(
-            accept_narration_with_cast(line, &[], &["Dewr"]).unwrap_or_else(|| {
-                "You take in the muddy street.".into()
-            }),
+            accept_narration_with_cast(line, &[], &["Dewr"])
+                .unwrap_or_else(|| { "You take in the muddy street.".into() }),
             "You take in the muddy street."
         );
         // Second person is fine.
@@ -1760,9 +1858,8 @@ mod tests {
 
     #[tokio::test]
     async fn scene_narration_rejects_npc_look_then_fallback() {
-        let llm = FakeLlm::new([
-            r#"{"line":"Dewr looked around, his eyes scanning the surroundings."}"#,
-        ]);
+        let llm =
+            FakeLlm::new([r#"{"line":"Dewr looked around, his eyes scanning the surroundings."}"#]);
         let req = SceneRequest {
             location: "outside the tavern".into(),
             known_goal: "Find the amulet".into(),
