@@ -3,7 +3,10 @@
 //! Engine truth for presence. Quest NPCs are world-owned; ambient extras are
 //! coordinator-owned cards the AI may invent on enter/look.
 
+use hexbee_store::SoftSave;
+
 use crate::cards::CharacterCard;
+use crate::soft_play;
 use crate::state::{Location, NpcId, WorldState};
 
 const QUEST_RESERVED: &[&str] = &[
@@ -118,6 +121,91 @@ impl SceneSnapshot {
     pub fn presence_count(&self) -> usize {
         self.visible_npcs.len() + self.ambient_ids.len()
     }
+}
+
+/// Director-owned room state that decides whether arrival paint can be reused.
+pub fn arrival_cache_key(world: &WorldState, scene: &SceneCoordinator, soft: &SoftSave) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let loc = world.location;
+    let sid = soft_play::scene_id(loc);
+    let mut h = DefaultHasher::new();
+    sid.hash(&mut h);
+    loc.hash(&mut h);
+
+    let mut marks = world.marks_at(loc);
+    marks.sort();
+    for m in marks {
+        m.hash(&mut h);
+    }
+
+    for id in [NpcId::Dewr, NpcId::Sally, NpcId::Groll, NpcId::Dremis] {
+        let Some(rt) = world.npc(id) else {
+            continue;
+        };
+        if rt.scene != loc {
+            continue;
+        }
+        id.hash(&mut h);
+        rt.alive.hash(&mut h);
+    }
+
+    let mut ambient_ids: Vec<&str> = scene
+        .ambient_here(loc)
+        .into_iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    ambient_ids.sort_unstable();
+    for id in ambient_ids {
+        id.hash(&mut h);
+    }
+
+    if let Some(soft_scene) = soft.scenes.get(sid) {
+        let mut interests = soft_scene.interests.clone();
+        interests.sort_by(|a, b| a.id.cmp(&b.id));
+        for interest in interests {
+            interest.id.hash(&mut h);
+            interest.kind.as_str().hash(&mut h);
+            interest.label.hash(&mut h);
+            interest.r#ref.hash(&mut h);
+        }
+    }
+
+    let mut entities: Vec<_> = soft
+        .entities
+        .values()
+        .filter(|e| e.scene == sid)
+        .collect();
+    entities.sort_by(|a, b| a.id.cmp(&b.id));
+    for entity in entities {
+        entity.id.hash(&mut h);
+        let mut flags = entity.flags.clone();
+        flags.sort();
+        for flag in flags {
+            flag.hash(&mut h);
+        }
+    }
+
+    world.player.aura_cleared.hash(&mut h);
+    match loc {
+        Location::Outside => {
+            world.player.dewr_scam_cleared.hash(&mut h);
+        }
+        Location::MainHall => {
+            world.player.dewr_scam_cleared.hash(&mut h);
+            world.player.noticed_storage_seal.hash(&mut h);
+            world.player.storage_seal_broken.hash(&mut h);
+        }
+        Location::StorageRoom => {
+            world.player.has_password.hash(&mut h);
+            world.player.noticed_storage_seal.hash(&mut h);
+            world.player.storage_seal_broken.hash(&mut h);
+        }
+        Location::Kitchen | Location::Upstairs => {}
+    }
+
+    h.finish()
 }
 
 /// Sticky conversation focus + ambient cast for the live scene.
@@ -304,6 +392,7 @@ impl SceneCoordinator {
         world.player.has_password.hash(&mut h);
         world.player.groll_rebuffed.hash(&mut h);
         world.player.noticed_storage_seal.hash(&mut h);
+        world.player.storage_seal_broken.hash(&mut h);
         world.sword_offer_available.hash(&mut h);
         world.sword_offer_taken.hash(&mut h);
         for a in &self.ambient {
@@ -313,13 +402,13 @@ impl SceneCoordinator {
         h.finish()
     }
 
-    /// When to run transition + arrival paint — location or major room-state shift only.
-    pub fn paint_fingerprint(&self, world: &WorldState) -> u64 {
+    /// When the CLI should treat this as a new room page (location only), not soft scars or aura.
+    /// Arrival prose reuse uses [`arrival_cache_key`] separately.
+    pub fn paint_fingerprint(&self, world: &WorldState, _soft: &SoftSave) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
         world.location.hash(&mut h);
-        world.player.aura_cleared.hash(&mut h);
         h.finish()
     }
 
@@ -362,6 +451,14 @@ impl SceneCoordinator {
                 facts.push("stairs_up_visible=true".into());
                 if world.sword_offer_available && !world.sword_offer_taken {
                     facts.push("patron_eyeing_knife_and_coin=true".into());
+                }
+                if world.player.storage_seal_broken {
+                    facts.push("seal_broken=true".into());
+                    facts.push("panel_ajar=true".into());
+                } else if world.player.noticed_storage_seal {
+                    facts.push("seal_in_seam=true".into());
+                    facts.push("seal_unbroken=true".into());
+                    facts.push("panel_does_not_shift=true".into());
                 }
             }
             Location::Kitchen => facts.push("food_and_drink_for_sale=true".into()),
@@ -583,10 +680,12 @@ impl SceneCoordinator {
 
     /// Deterministic ambient cast when the LLM fails or is absent.
     pub fn fallback_ambient(location: Location) -> Vec<CharacterCard> {
+        use crate::state::Sex;
         match location {
             Location::Outside => vec![CharacterCard::ambient(
                 "street_dog",
                 "a mangy dog",
+                Sex::Male,
                 "wary, hungry",
                 "A thin dog watches from the gutter, ears half-up.",
                 "whine, soft growl",
@@ -595,6 +694,7 @@ impl SceneCoordinator {
                 CharacterCard::ambient(
                     "carter",
                     "a tired carter",
+                    Sex::Male,
                     "weary, blunt",
                     "A road-dusted carter nurses a mug by the hearth.",
                     "plain, tired",
@@ -602,6 +702,7 @@ impl SceneCoordinator {
                 CharacterCard::ambient(
                     "piper",
                     "a pipe smoker",
+                    Sex::Male,
                     "quiet, watchful",
                     "Someone in a patched coat smokes a long pipe near the wall.",
                     "soft, measured",
@@ -610,6 +711,7 @@ impl SceneCoordinator {
             Location::Kitchen => vec![CharacterCard::ambient(
                 "cook_hand",
                 "a kitchen hand",
+                Sex::Female,
                 "busy, short-tempered",
                 "A flour-dusted kitchen hand stirs a pot and watches the door.",
                 "brisk, clipped",
@@ -617,6 +719,7 @@ impl SceneCoordinator {
             Location::Upstairs => vec![CharacterCard::ambient(
                 "chambermaid",
                 "a chambermaid",
+                Sex::Female,
                 "polite, hurried",
                 "A chambermaid carries linens down the narrow hall.",
                 "soft, quick",
@@ -664,7 +767,13 @@ impl SceneCoordinator {
         match world.location {
             Location::StorageRoom if !player.aura_cleared => "the shape waiting in the dark ahead",
             Location::StorageRoom => "the smoke-wreathed figure, and the way he watches you",
+            Location::MainHall if player.storage_seal_broken => {
+                "the ajar panel and the broken seal in the open seam"
+            }
             Location::MainHall => "a panel on the back wall that sits a little proud of the others",
+            Location::Kitchen | Location::Upstairs if player.storage_seal_broken => {
+                "the way back to the hall, and the ajar panel along the far wall"
+            }
             Location::Kitchen | Location::Upstairs => {
                 "the way back to the hall, and the uneven panel along the far wall"
             }
@@ -749,12 +858,68 @@ mod tests {
         world.player.noticed_storage_seal = false;
         world.player.has_password = true;
         assert!(SceneCoordinator::spotlight(&world).contains("panel"));
+        world.player.storage_seal_broken = true;
+        assert!(
+            SceneCoordinator::spotlight(&world).contains("broken")
+                || SceneCoordinator::spotlight(&world).contains("ajar"),
+            "open seal should spotlight the broken seam"
+        );
         world.location = Location::StorageRoom;
         world.player.aura_cleared = true;
         assert!(SceneCoordinator::spotlight(&world).contains("watches"));
         world.player.has_amulet = true;
         world.location = Location::MainHall;
         assert!(SceneCoordinator::spotlight(&world).contains("street"));
+    }
+
+    #[test]
+    fn main_hall_arrival_key_changes_when_seal_breaks() {
+        let mut world = WorldState::default();
+        world.location = Location::MainHall;
+        world.player.dewr_scam_cleared = true;
+        world.player.noticed_storage_seal = true;
+        let scene = SceneCoordinator::new();
+        let soft = SoftSave::default();
+        let before = arrival_cache_key(&world, &scene, &soft);
+        world.player.storage_seal_broken = true;
+        let after = arrival_cache_key(&world, &scene, &soft);
+        assert_ne!(
+            before, after,
+            "open seal must invalidate main-hall arrival paint cache"
+        );
+    }
+
+    #[test]
+    fn main_hall_snapshot_facts_follow_seal_state() {
+        let mut world = WorldState::default();
+        world.location = Location::MainHall;
+        world.player.dewr_scam_cleared = true;
+        let coord = SceneCoordinator::new();
+        let sealed_idle = coord.snapshot(&world);
+        assert!(
+            !sealed_idle.facts.iter().any(|f| f.contains("seal_")),
+            "unnoticed seal stays out of facts, got {:?}",
+            sealed_idle.facts
+        );
+        world.player.noticed_storage_seal = true;
+        let noticed = coord.snapshot(&world);
+        assert!(
+            noticed.facts.iter().any(|f| f == "seal_unbroken=true"),
+            "noticed sealed panel should lock unbroken, got {:?}",
+            noticed.facts
+        );
+        world.player.storage_seal_broken = true;
+        let open = coord.snapshot(&world);
+        assert!(
+            open.facts.iter().any(|f| f == "seal_broken=true"),
+            "open seal should lock seal_broken, got {:?}",
+            open.facts
+        );
+        assert!(
+            !open.facts.iter().any(|f| f == "seal_unbroken=true"),
+            "open seal must not still claim unbroken, got {:?}",
+            open.facts
+        );
     }
 
     #[test]
@@ -845,6 +1010,7 @@ mod tests {
             vec![CharacterCard::ambient(
                 "carter",
                 "a tired carter",
+                crate::state::Sex::Male,
                 "weary",
                 "A carter by the hearth.",
                 "plain",
@@ -858,7 +1024,14 @@ mod tests {
         // Reserved ids dropped.
         coord.register_ambient(
             Location::MainHall,
-            vec![CharacterCard::ambient("dewr", "Fake", "x", "x", "x")],
+            vec![CharacterCard::ambient(
+                "dewr",
+                "Fake",
+                crate::state::Sex::Male,
+                "x",
+                "x",
+                "x",
+            )],
         );
         assert!(coord.find_ambient(Location::MainHall, "dewr").is_none());
     }
@@ -867,20 +1040,57 @@ mod tests {
     fn paint_fingerprint_ignores_ambient_seed() {
         let mut world = WorldState::default();
         world.location = Location::MainHall;
+        let soft = SoftSave::default();
         let mut coord = SceneCoordinator::new();
-        let before = coord.paint_fingerprint(&world);
+        let before = coord.paint_fingerprint(&world, &soft);
         coord.register_ambient(
             Location::MainHall,
             vec![crate::cards::CharacterCard::ambient(
                 "carter",
                 "a tired carter",
+                crate::state::Sex::Male,
                 "weary",
                 "A road-dusted carter nurses a mug.",
                 "plain",
             )],
         );
-        assert_eq!(before, coord.paint_fingerprint(&world));
+        assert_eq!(before, coord.paint_fingerprint(&world, &soft));
         assert_ne!(before, coord.fingerprint(&world));
+    }
+
+    #[test]
+    fn paint_fingerprint_ignores_aura_follows_location() {
+        let mut world = WorldState::default();
+        world.location = Location::StorageRoom;
+        let soft = SoftSave::default();
+        let coord = SceneCoordinator::new();
+        let before = coord.paint_fingerprint(&world, &soft);
+        world.player.aura_cleared = true;
+        assert_eq!(
+            before,
+            coord.paint_fingerprint(&world, &soft),
+            "aura clear must not force a new room page"
+        );
+        world.location = Location::MainHall;
+        assert_ne!(
+            before,
+            coord.paint_fingerprint(&world, &soft),
+            "leaving storage must force a new room page"
+        );
+    }
+
+    #[test]
+    fn arrival_cache_key_stable_when_unchanged() {
+        let mut world = WorldState::default();
+        world.location = Location::MainHall;
+        world.player.dewr_scam_cleared = true;
+        let soft = SoftSave::default();
+        let coord = SceneCoordinator::new();
+        let a = arrival_cache_key(&world, &coord, &soft);
+        let b = arrival_cache_key(&world, &coord, &soft);
+        assert_eq!(a, b);
+        world.add_mark(Location::MainHall, "blood_on_floor");
+        assert_ne!(a, arrival_cache_key(&world, &coord, &soft));
     }
 
     #[test]

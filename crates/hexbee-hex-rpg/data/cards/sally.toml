@@ -1,5 +1,6 @@
 id = "sally"
 name = "Sally"
+sex = "female"
 temperament = "flirty, warm to the player, works tips"
 description = "Attractive tavern wench with no weapon. Responds well to charm."
 voice = "playful, teasing"

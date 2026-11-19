@@ -10,5 +10,6 @@ description = "Shared intents, config, errors, logging, and metrics for Hexbee"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

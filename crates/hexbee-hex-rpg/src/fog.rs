@@ -2,13 +2,13 @@
 
 use crate::state::{Location, TableMode, WorldState};
 
-/// Whether the next seat must clear the board before seeing their scene.
-pub fn needs_fog_gate(
+/// Shared fog policy using string scene ids (YAML graphs and Location keys).
+pub fn needs_fog_gate_scenes(
     mode: TableMode,
     prev_actor: &str,
     next_actor: &str,
-    prev_scene: Location,
-    next_scene: Location,
+    prev_scene: &str,
+    next_scene: &str,
 ) -> bool {
     if prev_actor == next_actor {
         return false;
@@ -17,6 +17,23 @@ pub fn needs_fog_gate(
         TableMode::Pvp => true,
         TableMode::Pve => prev_scene != next_scene,
     }
+}
+
+/// Whether the next seat must clear the board before seeing their scene.
+pub fn needs_fog_gate(
+    mode: TableMode,
+    prev_actor: &str,
+    next_actor: &str,
+    prev_scene: Location,
+    next_scene: Location,
+) -> bool {
+    needs_fog_gate_scenes(
+        mode,
+        prev_actor,
+        next_actor,
+        prev_scene.display_name(),
+        next_scene.display_name(),
+    )
 }
 
 /// Convenience over world seat map + table mode.
@@ -70,6 +87,31 @@ mod tests {
             "mira",
             Location::MainHall,
             Location::Kitchen,
+        ));
+    }
+
+    #[test]
+    fn string_scenes_pve_and_pvp() {
+        assert!(!needs_fog_gate_scenes(
+            TableMode::Pve,
+            "player1",
+            "player1_b",
+            "Hall",
+            "Hall",
+        ));
+        assert!(needs_fog_gate_scenes(
+            TableMode::Pve,
+            "player1",
+            "player2",
+            "S",
+            "Hall",
+        ));
+        assert!(needs_fog_gate_scenes(
+            TableMode::Pvp,
+            "player1",
+            "player2",
+            "Hall",
+            "Hall",
         ));
     }
 }

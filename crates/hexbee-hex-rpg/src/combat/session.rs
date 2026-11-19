@@ -13,6 +13,11 @@ use super::proficiency::ProficiencyRank;
 use super::stealth::attempt_silent;
 
 pub fn player_fighter(p: &PlayerState) -> Fighter {
+    player_fighter_with_weapon(p, None)
+}
+
+/// Build the PC fighter; `weapon_override` is used for room soft improvised weapons.
+pub fn player_fighter_with_weapon(p: &PlayerState, weapon_override: Option<Weapon>) -> Fighter {
     Fighter {
         id: "pc".into(),
         name: if p.name.trim().is_empty() {
@@ -20,8 +25,12 @@ pub fn player_fighter(p: &PlayerState) -> Fighter {
         } else {
             p.name.clone()
         },
-        weapon: p.weapon,
-        off_hand: p.off_hand,
+        weapon: weapon_override.unwrap_or(p.weapon),
+        off_hand: if weapon_override.is_some() {
+            None
+        } else {
+            p.off_hand
+        },
         dual_wield_proficient: p.dual_wield_proficient,
         proficiency: ProficiencyRank::Trained,
         str: p.build.abilities.str,
@@ -33,6 +42,9 @@ pub fn player_fighter(p: &PlayerState) -> Fighter {
         armor: vec![ArmorPiece::clothing()],
         injuries: p.injuries.clone(),
         is_player: true,
+        reach_override: None,
+        prefer_mechanism: None,
+        ranged_override: None,
     }
 }
 
@@ -57,6 +69,9 @@ pub fn npc_fighter(npc: &NpcRuntime, display: &str) -> Fighter {
         armor: vec![ArmorPiece::clothing()],
         injuries: npc.injuries.clone(),
         is_player: false,
+        reach_override: None,
+        prefer_mechanism: None,
+        ranged_override: None,
     }
 }
 

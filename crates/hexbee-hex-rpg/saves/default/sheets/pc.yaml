@@ -1,5 +1,5 @@
 id: pc
-name: Jules
+name: Julius
 player_controllable: true
 voice: determined adventurer
 traits:
@@ -17,9 +17,9 @@ stats:
   preset: face
   proficiency_bonus: 2
   skills:
-  - sleight_of_hand
-  - stealth
-  - investigation
+  - intimidation
+  - deception
+  - perception
   - insight
   str: 10
   wis: 14

@@ -30,6 +30,12 @@ pub struct Fighter {
     pub armor: Vec<ArmorPiece>,
     pub injuries: InjurySheet,
     pub is_player: bool,
+    /// Sheet override for weapon reach (e.g. club → long).
+    pub reach_override: Option<MeleeRangeType>,
+    /// Preferred damage mechanism from sheet (`crush` / blunt, …).
+    pub prefer_mechanism: Option<DamageMechanism>,
+    /// Sheet `weapon_reach: ranged` — treat as a ranged weapon.
+    pub ranged_override: Option<bool>,
 }
 
 impl Fighter {
@@ -81,7 +87,16 @@ pub fn resolve_swing<R: Rng>(
     if !defender.is_alive() || !attacker.is_alive() {
         return;
     }
-    let profile = attacker.weapon.profile();
+    let mut profile = attacker.weapon.profile();
+    if let Some(r) = attacker.reach_override {
+        profile.range = r;
+    }
+    if attacker.ranged_override == Some(true) {
+        profile.ranged = true;
+        profile.finesse = true;
+        profile.force = false;
+    }
+    let prefer_mechanism = prefer_mechanism.or(attacker.prefer_mechanism);
     if profile.ranged {
         if matches!(distance, DistanceBand::Out) {
             log.push(CombatEvent::Attack {
@@ -90,10 +105,17 @@ pub fn resolve_swing<R: Rng>(
                 weapon: attacker.weapon.display_name().into(),
                 hit: false,
                 margin: 0,
+                roll_d20: None,
+                attack_total: None,
+                defense_tn: None,
+                damage_roll: None,
+                damage_effective: None,
                 location: None,
                 mechanism: None,
                 severity: None,
                 bleed_started: false,
+                bleed_elapsed: None,
+                bleed_lethal_at: None,
                 silent: false,
                 dual_wield_penalty,
             });
@@ -106,10 +128,17 @@ pub fn resolve_swing<R: Rng>(
             weapon: attacker.weapon.display_name().into(),
             hit: false,
             margin: 0,
+            roll_d20: None,
+            attack_total: None,
+            defense_tn: None,
+            damage_roll: None,
+            damage_effective: None,
             location: None,
             mechanism: None,
             severity: None,
             bleed_started: false,
+            bleed_elapsed: None,
+            bleed_lethal_at: None,
             silent: false,
             dual_wield_penalty,
         });
@@ -118,8 +147,10 @@ pub fn resolve_swing<R: Rng>(
 
     // Constriction: long weapons hampered when flagged on attacker context — caller can pass
     // via dual_wield_penalty-like flag; handled as accuracy −d4 if long + cramped.
-    let mut reach_steps =
-        melee_range_accuracy_steps(profile.range, defender.weapon.profile().range);
+    let def_range = defender
+        .reach_override
+        .unwrap_or(defender.weapon.profile().range);
+    let mut reach_steps = melee_range_accuracy_steps(profile.range, def_range);
     if distance == DistanceBand::Here && profile.range == MeleeRangeType::Long {
         reach_steps = -1; // cramped
     }
@@ -154,10 +185,17 @@ pub fn resolve_swing<R: Rng>(
             weapon: attacker.weapon.display_name().into(),
             hit: false,
             margin,
+            roll_d20: Some(d20),
+            attack_total: Some(attack_total),
+            defense_tn: Some(def_tn),
+            damage_roll: None,
+            damage_effective: None,
             location: None,
             mechanism: None,
             severity: None,
             bleed_started: false,
+            bleed_elapsed: None,
+            bleed_lethal_at: None,
             silent: silent_ok && profile.quiet,
             dual_wield_penalty,
         });
@@ -174,7 +212,8 @@ pub fn resolve_swing<R: Rng>(
         .unwrap_or_else(|| defender.body.parts[0].clone());
 
     let mechanism = profile.pick_mechanism(prefer_mechanism);
-    let mut dmg = roll_die(profile.die, rng);
+    let damage_die = roll_die(profile.die, rng);
+    let mut dmg = damage_die;
     dmg += margin / 3;
     // Size advantage bigger → smaller (unless high proficiency bypass).
     let size_delta = attacker
@@ -207,17 +246,26 @@ pub fn resolve_swing<R: Rng>(
     }
 
     let mut death_cause = None;
+    let mut stump_tear = false;
     if severity == WoundSeverity::Catastrophic {
         if let Some(sw) = &part.death_switch {
             death_cause = Some(sw.clone());
         } else if part.vital {
             death_cause = Some(part.id.clone());
-        } else if part.carrying || part.mobility {
+        } else if part.carrying || part.mobility || part.grip {
+            // Limb destroyed — crush prefers loss over bleed; any tear opens a stump.
             wound.flags.push("amputate".into());
+            InjurySheet::apply_stump_bleed(&mut wound);
+            stump_tear = true;
         }
     }
 
     let bleed_started = wound.bleed.is_some();
+    let (bleed_elapsed, bleed_lethal_at) = wound
+        .bleed
+        .as_ref()
+        .map(|b| (Some(b.elapsed), Some(b.lethal_at)))
+        .unwrap_or((None, None));
     defender
         .injuries
         .apply_wound(wound, defender.consciousness_threshold());
@@ -232,7 +280,17 @@ pub fn resolve_swing<R: Rng>(
         log.push(CombatEvent::Switch {
             subject: defender.name.clone(),
             switch: "unconscious".into(),
-            reason: "pain_threshold".into(),
+            reason: if stump_tear {
+                "limb_loss".into()
+            } else {
+                "pain_threshold".into()
+            },
+        });
+    } else if stump_tear {
+        log.push(CombatEvent::Switch {
+            subject: defender.name.clone(),
+            switch: "maimed".into(),
+            reason: part.id.clone(),
         });
     }
 
@@ -242,10 +300,17 @@ pub fn resolve_swing<R: Rng>(
         weapon: attacker.weapon.display_name().into(),
         hit: true,
         margin,
+        roll_d20: Some(d20),
+        attack_total: Some(attack_total),
+        defense_tn: Some(def_tn),
+        damage_roll: Some(damage_die),
+        damage_effective: Some(effective),
         location: Some(part.label.clone()),
         mechanism: Some(mechanism.as_str().into()),
         severity: Some(severity.as_str().into()),
         bleed_started,
+        bleed_elapsed,
+        bleed_lethal_at,
         silent: silent_ok && profile.quiet,
         dual_wield_penalty,
     });
@@ -350,6 +415,9 @@ mod tests {
             armor: vec![ArmorPiece::clothing()],
             injuries: InjurySheet::default(),
             is_player: name == "You",
+            reach_override: None,
+            prefer_mechanism: None,
+            ranged_override: None,
         }
     }
 

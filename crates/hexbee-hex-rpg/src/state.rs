@@ -19,6 +19,36 @@ pub enum TableMode {
     Pvp,
 }
 
+/// Binary sex for characters and creatures (he/she, sir/ma'am). No pronouns field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Sex {
+    #[default]
+    Male,
+    Female,
+}
+
+impl Sex {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sex::Male => "male",
+            Sex::Female => "female",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "male" | "m" | "man" | "boy" => Some(Sex::Male),
+            "female" | "f" | "woman" | "girl" => Some(Sex::Female),
+            _ => None,
+        }
+    }
+}
+
+fn default_player_look() -> String {
+    "an ordinary traveler".into()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Location {
     /// Street / porch in front of the tavern door.
@@ -60,7 +90,19 @@ impl Location {
     /// Scan free text for a destination (e.g. "go to the kitchen").
     pub fn parse_from_text(text: &str) -> Option<Self> {
         let lower = text.to_lowercase();
-        if lower.contains("upstairs") || lower.contains("bedroom") {
+        // Down before up — "go down the stairs" must not latch onto upstairs.
+        if lower.contains("downstairs")
+            || lower.contains("down the stairs")
+            || lower.contains("down stairs")
+            || (lower.contains("stairs") && lower.contains("down"))
+        {
+            return Some(Location::MainHall);
+        }
+        if lower.contains("upstairs")
+            || lower.contains("bedroom")
+            || lower.contains("up the stairs")
+            || (lower.contains("stairs") && lower.contains("up"))
+        {
             return Some(Location::Upstairs);
         }
         if lower.contains("kitchen") {
@@ -75,6 +117,8 @@ impl Location {
         if lower.contains("main hall")
             || lower.contains("into the hall")
             || lower.contains("to the hall")
+            || lower.contains("enter the hall")
+            || lower.contains("enter hall")
         {
             return Some(Location::MainHall);
         }
@@ -156,15 +200,32 @@ impl NpcId {
     }
 }
 
+/// Room-only soft prop currently in hand (never career / inventory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftWield {
+    pub scene: String,
+    pub interest_id: String,
+    pub label: String,
+    pub weapon: Weapon,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerState {
     /// Display name for the traveler (status bar + POV prompts).
     #[serde(default = "default_player_name")]
     pub name: String,
+    #[serde(default)]
+    pub sex: Sex,
+    /// Brief appearance line for NPC reaction and action flavor.
+    #[serde(default = "default_player_look")]
+    pub look: String,
     pub hp: i32,
     pub max_hp: i32,
     pub gold: i32,
     pub weapon: Weapon,
+    /// Ephemeral improvised soft weapon for this room only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_wield: Option<SoftWield>,
     /// SRD 5e-shaped build (abilities + skill proficiencies).
     #[serde(default)]
     pub build: crate::skills::CharacterBuild,
@@ -183,6 +244,12 @@ pub struct PlayerState {
     /// Player noticed the proud wall panel / storage seam (explore lead for Groll).
     #[serde(default)]
     pub noticed_storage_seal: bool,
+    /// Panel seal opened after the word was used (travel or press). Soft smash cannot set this.
+    #[serde(default)]
+    pub storage_seal_broken: bool,
+    /// First abandon without the amulet already warned — second leave runs the ambush.
+    #[serde(default)]
+    pub leave_warned: bool,
     /// Open wounds / scars — empty means healthy.
     #[serde(default)]
     pub injuries: InjurySheet,
@@ -219,10 +286,13 @@ impl Default for PlayerState {
     fn default() -> Self {
         Self {
             name: default_player_name(),
+            sex: Sex::Male,
+            look: default_player_look(),
             hp: 10,
             max_hp: 10,
             gold: 100,
             weapon: Weapon::Knife,
+            soft_wield: None,
             build: crate::skills::CharacterBuild::default(),
             has_password: false,
             has_amulet: false,
@@ -234,6 +304,8 @@ impl Default for PlayerState {
             dewr_scam_cleared: false,
             groll_rebuffed: false,
             noticed_storage_seal: false,
+            storage_seal_broken: false,
+            leave_warned: false,
             injuries: InjurySheet::default(),
             diseases: DiseaseSheet::default(),
             resources: ResourceSheet::default(),
@@ -332,6 +404,9 @@ pub struct WorldState {
     /// When false, hydrate quest NPC home/scene from tavern defaults (old saves).
     #[serde(default)]
     pub presence_ready: bool,
+    /// Persisted scene outcome: `death` / `bad_ending` / `victory`.
+    #[serde(default)]
+    pub scene_end: Option<String>,
 }
 
 impl Default for WorldState {
@@ -419,6 +494,7 @@ impl Default for WorldState {
             seat_scenes: HashMap::new(),
             table_mode: TableMode::Pve,
             presence_ready: true,
+            scene_end: None,
         }
     }
 }
@@ -467,6 +543,10 @@ impl WorldState {
                     rt.scene = home;
                 }
             } else if rt.scene == Location::Outside {
+                rt.scene = home;
+            }
+            // Storage is sealed — only Dremis belongs there.
+            if !matches!(id, NpcId::Dremis) && rt.scene == Location::StorageRoom {
                 rt.scene = home;
             }
         }

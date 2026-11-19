@@ -1,0 +1,15 @@
+# Place in The Blackfall Citadel.
+id: Dining
+name: Royal Dining Room
+description: A fancy eating space fit for a queen
+exits:
+  - Royal_Kitchen
+  - Bedroom
+props:
+  - Fancy eating Table
+  - Fancy Chairs
+  - Large Windows
+main: queen
+occupants:
+  - queen
+flags: {}

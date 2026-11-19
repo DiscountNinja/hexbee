@@ -15,10 +15,15 @@ path = "src/main.rs"
 hexbee-core = { workspace = true }
 hexbee-kernel = { workspace = true }
 hexbee-provider = { workspace = true }
+hexbee-mcp = { workspace = true }
 hexbee-hex-rpg = { workspace = true }
 hexbee-hex-cards = { workspace = true }
 hexbee-store = { workspace = true }
+hexbee-daemon = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 rustyline = { workspace = true }
+crossterm = { workspace = true }
 unicode-width = "0.2"
+serde_json = { workspace = true }
+dirs = "5"

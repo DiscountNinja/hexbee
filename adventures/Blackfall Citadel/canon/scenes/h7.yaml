@@ -1,0 +1,15 @@
+# Place in The Blackfall Citadel.
+id: H7
+name: Hedge Maze
+alias: HM
+description: A dark maze of bushes lit only by starlight, grass & mud make up the pathways.
+exits:
+  - H3
+  - H4
+  - H9
+  - H10
+props:
+  - dead leaves
+main: null
+occupants: []
+flags: {}

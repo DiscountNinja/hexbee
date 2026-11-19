@@ -33,9 +33,12 @@ const KERNEL_COMMANDS: &[&str] = &[
     "deny",
     "grants",
     "locks",
+    "mcp",
     "goal",
     "metrics",
     "stats",
+    "benchmark",
+    "bench",
     "dict",
     "debug",
 ];
@@ -162,6 +165,10 @@ fn wants_scenario_menu(lower: &str) -> bool {
 
 fn rule_kernel_command(input: &str, lower: &str, actor: &str) -> Option<Intent> {
     let first = lower.split_whitespace().next()?;
+    // Bare "exit" quits (CLI confirms). "exit the kitchen" / multi-word is play action.
+    if first == "exit" && lower.split_whitespace().count() >= 2 {
+        return None;
+    }
     if KERNEL_COMMANDS.contains(&first) {
         metrics::inc_intent_command();
         info!(cmd = first, "kernel command detected");
@@ -169,6 +176,11 @@ fn rule_kernel_command(input: &str, lower: &str, actor: &str) -> Option<Intent> 
     }
     if lower == "new game" || lower.starts_with("new game ") {
         metrics::inc_intent_command();
+        return Some(Intent::command(input, actor));
+    }
+    if lower == "view card" || lower.starts_with("view card ") {
+        metrics::inc_intent_command();
+        info!(cmd = "view card", "kernel command detected");
         return Some(Intent::command(input, actor));
     }
     if lower.starts_with("actor ") {
@@ -337,6 +349,14 @@ mod tests {
     }
 
     #[test]
+    fn view_card_is_command_but_view_room_is_not() {
+        let intent = classify_line("view card player", "pc", true);
+        assert_eq!(intent.kind, IntentKind::Command);
+        let intent = classify_line("view the room", "pc", true);
+        assert_ne!(intent.kind, IntentKind::Command);
+    }
+
+    #[test]
     fn what_do_you_know_is_speech_not_query() {
         let intent = classify_line("what do you know", "pc", true);
         assert_eq!(intent.kind, IntentKind::Speech);
@@ -346,5 +366,16 @@ mod tests {
     fn inventory_is_query() {
         let intent = classify_line("inventory", "pc", true);
         assert_eq!(intent.kind, IntentKind::Query);
+    }
+
+    #[test]
+    fn bare_exit_is_command_multiword_exit_is_action() {
+        let bare = classify_line("exit", "pc", true);
+        assert_eq!(bare.kind, IntentKind::Command);
+        let room = classify_line("exit the kitchen", "pc", true);
+        assert_ne!(room.kind, IntentKind::Command);
+        assert_eq!(room.kind, IntentKind::Action);
+        let door = classify_line("exit through the door", "pc", true);
+        assert_eq!(door.kind, IntentKind::Action);
     }
 }

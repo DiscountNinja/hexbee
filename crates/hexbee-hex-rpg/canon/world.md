@@ -2,7 +2,7 @@
 
 A muddy street. Lantern light spills from a crooked tavern door.
 
-Tone: Snarky goblins, guarded secrets, dark knights. Short scene — one amulet, one password, one way out.
+Tone: Low-fantasy inn — candlelight, wood, stew, mud; no electricity, plastics, or modern kitchens. Snarky goblins, guarded secrets, dark knights. Short scene — one amulet, one password, one way out.
 
 ## Hard facts
 

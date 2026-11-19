@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Royal_Kitchen
+name: Royal Kitchen
+description: A spotless kitchen with fancy food
+exits:
+  - Dining
+  - Throneroom
+props:
+  - Firewood
+  - wood stoves
+  - Candelabra
+  - Empty Wine Racks
+main: player2
+occupants:
+  - player2
+flags: {}

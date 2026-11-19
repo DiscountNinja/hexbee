@@ -1,0 +1,24 @@
+id: player2
+name: Varkhan Dreadmoor
+player_controllable: true
+voice: low & commanding
+traits: [command, detective, cautious, detect, cupbearer]
+stats:
+  hp: 10
+  max_hp: 10
+  int: 14
+inventory: [ leather armor, moon sword, goat trumpet, bandages, wine bottle]
+flags: []
+known_facts: [The Warden, keeper of the citadel]
+relationships: { antagonist }
+temperament: stressed
+description: Cold, calculating, and intimidating. Someone who has spent years making a fortress inescapable.
+weapon: Moon sword
+weapon_damage: cut
+weapon_reach: medium
+likes: [ order ]
+taboos: [ chaos, Seraphine ordering him around ]
+progress:
+  exp_pool: 0
+  exp_per_beat: 0
+  max_grants: 0

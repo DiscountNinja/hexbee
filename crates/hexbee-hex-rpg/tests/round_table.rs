@@ -31,11 +31,19 @@ fn play(hex: &mut TavernHex, campaign: &mut Campaign, actor: &str, raw: &str) ->
         .lines
 }
 
+/// Bundled workspace may load a prior `saves/default` with scene_end — tests need a live table.
+fn fresh_table() -> (TavernHex, Campaign) {
+    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
+    campaign.state.runtime = serde_json::json!({});
+    let mut hex = TavernHex::new(&campaign);
+    hex.game.world.scene_end = None;
+    hex.game.world.situation.clock_beats = 0;
+    (hex, campaign)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn solo_spending_action_closes_the_round() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
-    let mut hex = TavernHex::new(&campaign);
-    hex.game.world.situation.clock_beats = 0;
+    let (mut hex, mut campaign) = fresh_table();
     let seats = campaign
         .controllable_actors()
         .into_iter()
@@ -55,14 +63,12 @@ async fn solo_spending_action_closes_the_round() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_seats_wait_until_both_have_gone() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
+    let (mut hex, mut campaign) = fresh_table();
     let mut mira = campaign.actors.get("pc").unwrap().clone();
     mira.id = "mira".into();
     mira.name = "Mira".into();
     mira.player_controllable = true;
     campaign.actors.insert("mira".into(), mira);
-    let mut hex = TavernHex::new(&campaign);
-    hex.game.world.situation.clock_beats = 0;
 
     let first = play(&mut hex, &mut campaign, "pc", "sit down");
     assert!(
@@ -85,9 +91,7 @@ async fn two_seats_wait_until_both_have_gone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn look_does_not_spend_the_turn() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
-    let mut hex = TavernHex::new(&campaign);
-    hex.game.world.situation.clock_beats = 0;
+    let (mut hex, mut campaign) = fresh_table();
     let lines = play(&mut hex, &mut campaign, "pc", "look around");
     assert!(
         lines.iter().all(|l| l != "— round —"),
@@ -100,11 +104,9 @@ async fn look_does_not_spend_the_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn opaque_command_does_not_spend_or_summon_npc() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
-    let mut hex = TavernHex::new(&campaign);
+    let (mut hex, mut campaign) = fresh_table();
     hex.game.world.location = hexbee_hex_rpg::Location::MainHall;
     hex.game.world.player.dewr_scam_cleared = true;
-    hex.game.world.situation.clock_beats = 0;
     let lines = play(&mut hex, &mut campaign, "pc", "ls");
     let text = lines.join("\n");
     assert!(
@@ -124,8 +126,7 @@ async fn opaque_command_does_not_spend_or_summon_npc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn round_close_is_narrator_spotlight_not_npc_speech() {
-    let mut campaign = Campaign::load(hexbee_hex_rpg::bundled_workspace_dir()).unwrap();
-    let mut hex = TavernHex::new(&campaign);
+    let (mut hex, mut campaign) = fresh_table();
     hex.game.world.location = hexbee_hex_rpg::Location::MainHall;
     hex.game.world.player.dewr_scam_cleared = true;
     hex.game.world.player.has_password = false;

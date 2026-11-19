@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Bedroom
+name: Royal Bed Chambers
+description: The Royal Bed Chambers of the Citadel, lush carpet, soft furnature, large windows.
+exits:
+  - Living
+  - Throneroom
+  - Dining
+props:
+  - Huge Bed
+  - Fancy drawers
+  - Candelabra
+  - Drapes
+main: null
+occupants: []
+flags: {}

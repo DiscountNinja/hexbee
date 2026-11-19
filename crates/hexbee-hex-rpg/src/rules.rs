@@ -142,11 +142,14 @@ pub fn match_rules_normalized(lower: &str) -> Option<RuleHit> {
         });
     }
 
-    // Leave / go / enter
+    // Leave / go / enter — room leave is travel; bare leave abandons the grounds.
     if wants_leave_command(&lower) {
         return Some(act("leave", false));
     }
-    if is_enter_or_go(&lower) {
+    if crate::organs::interpret::leave_names_a_room(&lower)
+        || is_enter_or_go(&lower)
+        || is_bare_entry(&lower)
+    {
         return Some(RuleHit {
             mode: TurnMode::Act,
             targets: vec![],
@@ -367,11 +370,30 @@ pub fn wants_sneak_past(lower: &str) -> bool {
 }
 
 fn is_enter_or_go(lower: &str) -> bool {
+    let lower = lower
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
     matches!(
         lower,
-        "enter" | "go in" | "go inside" | "walk in" | "step inside" | "head inside"
+        "enter"
+            | "go in"
+            | "go inside"
+            | "walk in"
+            | "step inside"
+            | "head inside"
+            | "walk inside"
+            | "come in"
+            | "come inside"
     ) || lower.starts_with("go to ")
         || lower.starts_with("go ")
+        || lower.starts_with("enter ")
+        || lower.starts_with("walk into ")
+        || lower.starts_with("walk in ")
+        || lower.starts_with("walk inside ")
+        || lower.starts_with("step into ")
+        || lower.starts_with("step inside ")
+        || lower.starts_with("head into ")
+        || lower.starts_with("head inside ")
         || looks_like_travel(lower)
         || lower.contains("sneak")
         || lower.contains("sneek")
@@ -384,7 +406,9 @@ fn looks_like_travel(lower: &str) -> bool {
     let verb = lower.starts_with("move ")
         || lower.starts_with("walk ")
         || lower.starts_with("climb ")
-        || lower.starts_with("head ");
+        || lower.starts_with("head ")
+        || lower.starts_with("enter ")
+        || lower.starts_with("step ");
     if !verb {
         return false;
     }
@@ -392,6 +416,8 @@ fn looks_like_travel(lower: &str) -> bool {
         || lower.contains("kitchen")
         || lower.contains("hall")
         || lower.contains("door")
+        || lower.contains("tavern")
+        || lower.contains("inside")
         || lower.contains("upstairs")
         || lower.contains("outside")
         || lower.contains("storage")
@@ -400,12 +426,27 @@ fn looks_like_travel(lower: &str) -> bool {
 
 /// A move that means "into the tavern" when the line names no room exit.
 pub fn is_bare_entry(lower: &str) -> bool {
-    let lower = lower.trim();
+    let lower = lower
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
     matches!(
         lower,
-        "enter" | "go in" | "go inside" | "walk in" | "step inside" | "head inside"
+        "enter"
+            | "go in"
+            | "go inside"
+            | "walk in"
+            | "step inside"
+            | "head inside"
+            | "walk inside"
+            | "come in"
+            | "come inside"
     ) || lower.contains("into the tavern")
+        || lower.contains("in the tavern")
+        || lower.contains("inside the tavern")
         || lower.contains("through the door")
+        || lower.contains("into the hall")
+        || lower.contains("inside the hall")
+        || lower.contains("enter the hall")
         || wants_sneak_past(lower)
         || (lower.contains("let") && (lower.contains("in") || lower.contains("pass")))
 }
@@ -766,6 +807,31 @@ mod tests {
     fn sneak_past_goblin_is_sneak_intent() {
         assert!(wants_sneak_past("sneak past the goblin"));
         assert!(!wants_sneak_past("enter the hall"));
+    }
+
+    #[test]
+    fn walk_into_the_tavern_is_go_not_look() {
+        for line in [
+            "Walk into the tavern.",
+            "walk into the tavern",
+            "walk inside the tavern",
+            "walk in teh tavern", // typo still names the tavern
+            "enter the tavern",
+            "go inside",
+        ] {
+            let h = match_rules(line).unwrap_or_else(|| panic!("expected go rule for {line}"));
+            assert_eq!(
+                h.action_hint.as_deref(),
+                Some("go"),
+                "expected go for {line}, got {h:?}"
+            );
+            assert_ne!(h.action_hint.as_deref(), Some("look"));
+        }
+        assert!(is_bare_entry("walk into the tavern"));
+        assert!(
+            is_enter_or_go("walk in teh tavern") || is_bare_entry("walk in teh tavern"),
+            "typo line should still travel via walk+tavern"
+        );
     }
 
     #[test]

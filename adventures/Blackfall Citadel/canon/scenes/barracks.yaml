@@ -1,0 +1,18 @@
+# Place in The Blackfall Citadel.
+id: Barracks
+name: Barracks
+description: Rows of oversized beds and foot lockers for the ogre garrison. The air smells of sweat and damp leather.
+exits:
+  - Hallway
+props:
+  - Beds
+  - Stools
+  - Foot Lockers
+  - Candelabra
+main: Ogre_sleepy
+occupants:
+  - Ogre_sleepy
+  - Ogre_sleepy
+  - Ogre_sleepy
+  - Ogre_sleepy
+flags: {}

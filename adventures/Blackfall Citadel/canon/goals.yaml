@@ -1,0 +1,14 @@
+# Module goals — complete_when paths are program-evaluated by the blackfall hex.
+goals:
+  - id: begin
+    description: Reach the escaped cell after the intro
+    complete_when: runtime.started
+  - id: queen_slain
+    description: Assassin wins when Queen Seraphine is dead
+    complete_when: runtime.queen_slain
+  - id: warden_victory
+    description: Antagonist table — Warden wins if Dewrik is dead and the Warden lives
+    complete_when: runtime.warden_victory
+  - id: victory
+    description: Pack victory outro (assassin path)
+    complete_when: runtime.ending == victory

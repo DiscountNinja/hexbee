@@ -1,8 +1,14 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use hexbee_core::metrics;
 
+use crate::model_predict::{
+    next_predict, persist_predict, PredictRole, PLAY_INFLATE_DOUBLES, PREDICT_CAP,
+};
 use crate::traits::{BoxFuture, LlmClient, LlmError, LlmResult, LlmStatus};
 
 #[derive(Debug, Clone)]
@@ -12,8 +18,12 @@ pub struct OllamaClient {
     http: reqwest::Client,
     /// Ollama-only: how long the model stays loaded after a request (`-1` = until unload).
     keep_alive: serde_json::Value,
-    num_predict_json: u32,
-    num_predict_text: u32,
+    num_predict_json: Arc<AtomicU32>,
+    num_predict_text: Arc<AtomicU32>,
+    /// Which store key to update when play-time inflate succeeds.
+    predict_role: PredictRole,
+    /// When false, empty replies are returned as-is with no bump/retry (bench settle / tests).
+    inflate_on_empty: Arc<AtomicBool>,
 }
 
 impl OllamaClient {
@@ -23,8 +33,10 @@ impl OllamaClient {
             model: model.into(),
             http: reqwest::Client::new(),
             keep_alive: keep_alive_from_env(),
-            num_predict_json: 120,
-            num_predict_text: 160,
+            num_predict_json: Arc::new(AtomicU32::new(120)),
+            num_predict_text: Arc::new(AtomicU32::new(160)),
+            predict_role: PredictRole::Json,
+            inflate_on_empty: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -35,14 +47,56 @@ impl OllamaClient {
     }
 
     /// Override Ollama `num_predict` for JSON and plain completions.
-    pub fn with_predict(mut self, json: u32, text: u32) -> Self {
-        self.num_predict_json = json;
-        self.num_predict_text = text;
+    pub fn with_predict(self, json: u32, text: u32) -> Self {
+        self.num_predict_json.store(json, Ordering::Relaxed);
+        self.num_predict_text.store(text, Ordering::Relaxed);
         self
+    }
+
+    /// Tag this peer for local predict persistence (json vs dialog).
+    pub fn with_predict_role(mut self, role: PredictRole) -> Self {
+        self.predict_role = role;
+        self
+    }
+
+    pub fn with_inflate(self, enabled: bool) -> Self {
+        self.inflate_on_empty.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_inflate_on_empty(&self, enabled: bool) {
+        self.inflate_on_empty.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn inflate_on_empty(&self) -> bool {
+        self.inflate_on_empty.load(Ordering::Relaxed)
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn num_predict_json(&self) -> u32 {
+        self.num_predict_json.load(Ordering::Relaxed)
+    }
+
+    pub fn num_predict_text(&self) -> u32 {
+        self.num_predict_text.load(Ordering::Relaxed)
+    }
+
+    pub fn predict_role(&self) -> PredictRole {
+        self.predict_role
+    }
+
+    /// Set both JSON and text predict budgets (bench settle / store overlay).
+    pub fn set_predict(&self, n: u32) {
+        let n = n.min(PREDICT_CAP).max(1);
+        self.num_predict_json.store(n, Ordering::Relaxed);
+        self.num_predict_text.store(n, Ordering::Relaxed);
     }
 
     /// Tiny JSON completion so Ollama loads the weights into memory.
@@ -127,7 +181,7 @@ struct PsResponse {
 
 impl LlmClient for OllamaClient {
     fn complete<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, LlmResult<String>> {
-        self.chat(system, user, false)
+        self.chat_with_inflate(system, user, false)
     }
 
     fn complete_json<'a>(
@@ -135,7 +189,7 @@ impl LlmClient for OllamaClient {
         system: &'a str,
         user: &'a str,
     ) -> BoxFuture<'a, LlmResult<String>> {
-        self.chat(system, user, true)
+        self.chat_with_inflate(system, user, true)
     }
 
     fn dialog<'a>(&'a self) -> &'a dyn LlmClient {
@@ -220,6 +274,46 @@ impl LlmClient for OllamaClient {
     }
 }
 
+/// Whether to request model thinking (`HEXBEE_OLLAMA_THINK=1`). Default: off.
+fn think_enabled() -> bool {
+    match std::env::var("HEXBEE_OLLAMA_THINK") {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    }
+}
+
+fn chat_request_body(
+    model: &str,
+    keep_alive: &serde_json::Value,
+    system: &str,
+    user: &str,
+    predict: u32,
+    json_format: bool,
+    think: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "think": think,
+        "keep_alive": keep_alive,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "options": {
+            "num_predict": predict,
+            "temperature": 0.4,
+        }
+    });
+    if json_format {
+        body["format"] = serde_json::json!("json");
+    }
+    body
+}
+
 fn pick_running(configured: &str, running: &[String]) -> Option<String> {
     if running.is_empty() {
         return None;
@@ -289,7 +383,75 @@ impl OllamaClient {
             .collect()
     }
 
-    fn chat<'a>(
+    /// Play path: on empty content, double predict up to [`PLAY_INFLATE_DOUBLES`] times.
+    fn chat_with_inflate<'a>(
+        &'a self,
+        system: &'a str,
+        user: &'a str,
+        json_format: bool,
+    ) -> BoxFuture<'a, LlmResult<String>> {
+        Box::pin(async move {
+            let mut doubles = 0u32;
+            let mut bumped = false;
+            loop {
+                let content = self.chat_once(system, user, json_format).await?;
+                if !content.trim().is_empty() || !self.inflate_on_empty() {
+                    if bumped && !content.trim().is_empty() {
+                        let n = if json_format {
+                            self.num_predict_json()
+                        } else {
+                            self.num_predict_text()
+                        };
+                        if let Err(e) = persist_predict(self.predict_role, &self.model, n) {
+                            warn!(error = %e, "persist predict failed");
+                        } else {
+                            info!(
+                                model = %self.model,
+                                role = self.predict_role.as_str(),
+                                predict = n,
+                                "predict inflated and saved"
+                            );
+                        }
+                    }
+                    return Ok(content);
+                }
+                if doubles >= PLAY_INFLATE_DOUBLES {
+                    warn!(
+                        model = %self.model,
+                        predict = self.num_predict_json(),
+                        "predict inflate exhausted"
+                    );
+                    return Ok(content);
+                }
+                let cur = if json_format {
+                    self.num_predict_json()
+                } else {
+                    self.num_predict_text()
+                };
+                let nxt = next_predict(cur);
+                if nxt <= cur {
+                    warn!(
+                        model = %self.model,
+                        predict = cur,
+                        "predict inflate exhausted"
+                    );
+                    return Ok(content);
+                }
+                warn!(
+                    model = %self.model,
+                    from = cur,
+                    to = nxt,
+                    "empty ollama content; inflating num_predict"
+                );
+                self.num_predict_json.store(nxt, Ordering::Relaxed);
+                self.num_predict_text.store(nxt, Ordering::Relaxed);
+                bumped = true;
+                doubles += 1;
+            }
+        })
+    }
+
+    fn chat_once<'a>(
         &'a self,
         system: &'a str,
         user: &'a str,
@@ -298,34 +460,32 @@ impl OllamaClient {
         Box::pin(async move {
             metrics::inc_llm_call();
             let url = format!("{}/api/chat", self.base_url);
+            let predict = if json_format {
+                self.num_predict_json()
+            } else {
+                self.num_predict_text()
+            };
             debug!(
                 model = %self.model,
                 system_len = system.len(),
                 user_len = user.len(),
                 json_format,
+                predict,
                 "ollama request"
             );
-            let mut body = serde_json::json!({
-                "model": self.model,
-                "stream": false,
-                "keep_alive": self.keep_alive.clone(),
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "options": {
-                    "num_predict": if json_format {
-                        self.num_predict_json
-                    } else {
-                        self.num_predict_text
-                    },
-                    "temperature": 0.4,
-                }
-            });
-            if json_format {
-                body["format"] = serde_json::json!("json");
-            }
-            debug!(keep_alive = %self.keep_alive, "ollama keep_alive");
+            // Top-level `think` (not options): qwen3.5 thinking otherwise burns num_predict
+            // and returns empty content. Default off for play latency; HEXBEE_OLLAMA_THINK=1 to enable.
+            let think = think_enabled();
+            let body = chat_request_body(
+                &self.model,
+                &self.keep_alive,
+                system,
+                user,
+                predict,
+                json_format,
+                think,
+            );
+            debug!(keep_alive = %self.keep_alive, think, "ollama keep_alive");
             let resp = match self.http.post(&url).json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -364,7 +524,7 @@ impl OllamaClient {
             match parsed.message.map(|m| m.content) {
                 Some(content) => {
                     metrics::inc_llm_success();
-                    info!(chars = content.len(), json_format, "ollama success");
+                    info!(chars = content.len(), json_format, predict, "ollama success");
                     Ok(content)
                 }
                 None => {
@@ -410,6 +570,22 @@ mod tests {
         let client = OllamaClient::new("http://127.0.0.1:11434", "qwen2.5:0.5b")
             .with_keep_alive(serde_json::json!(-1));
         assert_eq!(client.keep_alive, serde_json::json!(-1));
+    }
+
+    #[test]
+    fn chat_body_defaults_think_false() {
+        let body = chat_request_body(
+            "qwen3.5:4b",
+            &serde_json::json!(-1),
+            "sys",
+            "user",
+            768,
+            true,
+            false,
+        );
+        assert_eq!(body["think"], serde_json::json!(false));
+        assert_eq!(body["format"], serde_json::json!("json"));
+        assert_eq!(body["options"]["num_predict"], 768);
     }
 
     #[test]

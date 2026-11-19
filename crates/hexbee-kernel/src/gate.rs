@@ -89,12 +89,12 @@ impl CapabilityGate {
                 GateDecision::Deny(format!("capability denied: {capability}"))
             }
             CapabilityKind::Lock => {
-                let id = self.locks.propose(capability, payload);
+                let id = self.locks.propose(capability, payload.clone());
                 info!(%id, %capability, "lock request queued");
                 GateDecision::Lock(LockRequest {
                     id,
                     capability: capability.into(),
-                    payload: serde_json::Value::Null,
+                    payload,
                 })
             }
         }
@@ -160,6 +160,68 @@ mod tests {
     fn mail_send_denied() {
         let mut gate = CapabilityGate::new(HexConfig::default());
         let decision = gate.check_capability("mail.send", serde_json::json!({}));
+        assert!(matches!(decision, GateDecision::Deny(_)));
+    }
+
+    #[test]
+    fn lock_preserves_payload() {
+        let mut cfg = HexConfig::default();
+        cfg.grants.push(hexbee_store::GrantEntry {
+            capability: "mcp.demo.call".into(),
+            kind: CapabilityKind::Lock,
+            writable_paths: vec![],
+        });
+        let mut gate = CapabilityGate::new(cfg);
+        let payload = serde_json::json!({
+            "server": "demo",
+            "tool": "echo",
+            "arguments": { "msg": "hi" }
+        });
+        let decision = gate.check_capability("mcp.demo.call", payload.clone());
+        match decision {
+            GateDecision::Lock(req) => {
+                assert_eq!(req.capability, "mcp.demo.call");
+                assert_eq!(req.payload, payload);
+                assert_eq!(gate.locks.pending.len(), 1);
+                assert_eq!(gate.locks.pending[0].payload, payload);
+            }
+            other => panic!("expected Lock, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn approve_and_deny_mutate_queue() {
+        let mut cfg = HexConfig::default();
+        cfg.grants.push(hexbee_store::GrantEntry {
+            capability: "mcp.demo.call".into(),
+            kind: CapabilityKind::Lock,
+            writable_paths: vec![],
+        });
+        let mut gate = CapabilityGate::new(cfg);
+        let _ = gate.check_capability(
+            "mcp.demo.call",
+            serde_json::json!({"server":"demo","tool":"a","arguments":{}}),
+        );
+        let _ = gate.check_capability(
+            "mcp.demo.call",
+            serde_json::json!({"server":"demo","tool":"b","arguments":{}}),
+        );
+        assert_eq!(gate.locks.pending.len(), 2);
+        let id0 = gate.locks.pending[0].id.clone();
+        let id1 = gate.locks.pending[1].id.clone();
+        assert!(gate.locks.deny(&id0));
+        assert_eq!(gate.locks.pending.len(), 1);
+        let approved = gate.locks.approve(&id1).expect("approve");
+        assert_eq!(approved.capability, "mcp.demo.call");
+        assert!(gate.locks.pending.is_empty());
+        assert!(gate.locks.approve(&id1).is_none());
+        assert!(!gate.locks.deny(&id0));
+    }
+
+    #[test]
+    fn missing_capability_denied() {
+        let mut gate = CapabilityGate::new(HexConfig::default());
+        let decision = gate.check_capability("mcp.missing.call", serde_json::json!({}));
         assert!(matches!(decision, GateDecision::Deny(_)));
     }
 }

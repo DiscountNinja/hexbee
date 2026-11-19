@@ -16,7 +16,7 @@ HexBee is an open-source, local-first runtime that treats language models as org
 
 The useful slogan is incomplete: “making dumb AI smart.” The smarter part is scaffolding. Small models with short context (working assumption: ~40K-class local agents) become useful when they never have to remember the world, invent the rules, decide what is true, or fire a side effect.
 
-Version 1 proves the kernel on a text RPG hex. That genre is a test harness, not the ceiling. If a short scene can be saved, killed, reloaded, and continued without stat drift or “I-win” exploits, the same kernel can later host a secretary hex and, after that, heavier creative or development hexes.
+Version 1 proves the kernel on a text RPG hex. That genre is a test harness, not the ceiling. If a short scene can be saved, killed, reloaded, and continued without stat drift or “I-win” exploits, the same kernel can host product hexes on a shared control-plane daemon: security/doorbell first, then secretary/mail and heavier creative hexes.
 
 ---
 
@@ -74,7 +74,7 @@ Consequences:
 - Autonomous Director that runs unbounded without a yield.
 - Email, calendaring, or “write me an app.” Those are later hexes.
 - Training or fine-tuning models.
-- A database server. Files only, so the project stays mobile.
+- A separate database *server* product to install. Campaign canon stays files; the daemon may embed SQLite in-process for jobs, events, media index, and devices.
 - An open-ended shell or tool runner.
 
 ---
@@ -292,9 +292,16 @@ The kernel starts from an empty grant set. An organ may **emit** a request. It m
 | `mail.send` | SMTP send | deny | **hard lock** | deny |
 | `mail.delete` | Destroy a remote message | deny | **hard lock** | deny |
 | `cal.schedule` | Create a calendar event | deny | **hard lock** | deny |
+| `mcp.<server>.call` | Call a tool on a user-configured MCP server | deny | lock / grant | deny |
 | `fs.write_outside_campaign` | Touch files outside the campaign tree | deny | deny | lock |
 | `proc.exec` | Run a subprocess | deny | deny | lock |
 | `audio.control` | Change host volume / music | lock / stub | deny | deny |
+| `media.write` | Accept device media into host archive | deny | grant (narrow) | deny |
+| `vision.complete` | Run vision/summary organs over media | deny | grant / lock | deny |
+| `talk.answer` | Doorbell / kiosk talk agent reply | deny | lock | deny |
+| `media.evict` | Delete or overwrite archived media | deny | program / lock | deny |
+
+MCP servers are configured in user space (`~/.config/hexbee/mcp.toml` or `HEXBEE_MCP_CONFIG`), never in the campaign tree. Spawning those stdio children is **program-owned**; models do not get a free `proc.exec`. Each call still needs `mcp.<server_id>.call` in the hex grant table (default-deny). Operator commands: `mcp list`, `mcp call <server> <tool> [json]`, then `approve <id>` / `deny <id>` when the kind is `lock`.
 
 Narrow `store.patch` means the hex lists writable paths (`actors.*.inventory`, `scenes.*.flags`, `state.current_scene`, …). A Judge or Narrator that returns `actors.pc.stats.might = 99` is rejected by the gate, not debated.
 
@@ -324,8 +331,10 @@ The gate is kernel code. Hexes may *declare* grants in `hex.toml`. They may not 
 
 - `grants` — show the active hex capability table
 - `locks` — list pending lock requests
-- `approve <id>` — release one request after display
+- `approve <id>` — release one request after display (runs MCP when the capability is `mcp.*.call`)
 - `deny <id>` — discard it
+- `mcp` / `mcp list` — configured MCP servers and their tools
+- `mcp call <server> <tool> [json]` — propose or run a tool under the gate
 - `options` — includes continue budget, actor mode, provider map; audio stubs live here behind `audio.control`
 
 ---
@@ -369,9 +378,11 @@ Hybrid, because the models are small:
 
 Keep persistence out of the LLM. The kernel assembles each prompt from the store plus a short working window of the transcript. Sometimes the whole validated organ dump is kept (Narrator paragraph for the scene log). Sometimes only extracted fields are kept (Judge score, inventory delta). Program plus Extractor organ decide which.
 
-### 10.2 Why files, not a database
+### 10.2 Files plus embedded store
 
-The project should be mobile: copy a folder, kill the process, open it elsewhere. A campaign is a directory of JSON and Markdown. No database server. Optional later: zip export. This also plays well with Obsidian: `world.md` and notes are readable as notes.
+Campaign *canon* stays mobile files: copy a folder, kill the process, open it elsewhere. JSON, YAML, and Markdown remain the author-facing source of truth (and play well with Obsidian).
+
+The **control-plane daemon** may also own an **embedded SQLite** database in-process (no separate DB product to install) for runtime indexes: jobs, events, media metadata, device registry, worker health. **Only the daemon writes authoritative SQLite.** Workers return results on a result channel; the daemon validates and commits. Scratch/temp files on workers are allowed; durable state is not.
 
 ### 10.3 Campaign layout
 
@@ -474,6 +485,8 @@ Assumption: models are short-window and weak. Design for that. Do not hide a hug
 
 Concurrency: local VRAM is scarce. Default is one in-flight completion. “Worker threads” are logical organs and queued jobs, not parallel model loads. A later scheduler may serialize multiple organs onto one slot.
 
+**Predict budgets:** `num_predict` is budgeted by role (classify short, dialog larger), stored per model tag in `~/.config/hexbee/model_predict.toml`, inflated on empty replies, and settled by `benchmark`. The shared bench only proves a peer can return non-empty JSON. **When you start a new hex module**, add module-specific benchmark probes for that pack’s Narrator/Purpose paths (combat paint ≠ soft interact ≠ cards). Do not treat the generic dialog probe as module quality coverage.
+
 ---
 
 ## 16. Hex modules
@@ -525,12 +538,25 @@ Ship one short module: a single location or two, three actors, one GM goal that 
 - `hex.toml` validation including grants
 - Operator-visible traces (which organ ran, what was committed, what was denied)
 
-### Stage 2 — Secretary hex
+### Stage 2 — Platform spine (control plane)
+
+Phase 2 is the **runtime spine**, not endless RPG polish. Secretary/mail remains a *hex on the spine*, not the definition of Stage 2.
+
+- **Control-plane daemon:** owns grants, pairing, job truth, API, and all authoritative SQLite writes
+- **Scheduler ≠ dispatcher:** scheduler decides *what* and *when*; dispatcher decides *where* (worker capabilities / hardware)
+- **Result channel:** completion, errors, progress, worker health, cancellation acks; daemon validate-and-commit
+- **LLM gateway ≠ inference worker:** gateway owns model selection, context, budgets, provider routing, lifecycle; worker only executes inference (local or remote behind the same interface)
+- Workers (inference, media.encode, vision) never write authoritative DB; encode/LLM must not stall the daemon API loop
+- Thin desktop client + Linux tray/autostart as interfaces
+- **Android kiosk = extended hardware** (camera, mic, doorbell), not the policy owner or long-term archive
+- First product hex on the spine: **doorbell / security** (retention, vision day-summary, talk-agent behind grants)
+
+### Stage 2.5 — Secretary hex (on the spine)
 
 - IMAP/SMTP as structured objects in the store
 - Drafts only by default (`mail.draft` granted)
 - Hard locks on `mail.send`, `mail.delete`, `cal.schedule`
-- Same interpreter, same persistence rules, same gate
+- Same gate and daemon job path as other hexes
 
 ### Stage 3 — Creative / build hexes
 
@@ -543,20 +569,41 @@ Ship one short module: a single location or two, three actors, one GM goal that 
 
 ## 18. Runtime and repo shape
 
-Language: Rust. One binary, strict types for store patches and lock requests.
+Language: Rust. Daemon + thin clients; strict types for store patches, jobs, result-channel messages, and lock requests.
 
-Indicative crates (not mandated): a small REPL helper; `serde` + `serde_json`; `reqwest` or `ureq`; `jsonschema`; `thiserror`; `tracing`. Keep the surface small.
+Indicative crates (not mandated): a small REPL helper; `serde` + `serde_json`; `reqwest` or `ureq`; `rusqlite` (embedded, daemon-only); HTTP for local HexBee API; `jsonschema`; `thiserror`; `tracing`. Keep the surface small.
 
 Suggested layout:
 
-- `hexbee` (bin)
+- `hexbee` (bin / CLI: play REPL, daemon, client, tray, device-sim)
+- `hexbee-daemon` (control plane: SQLite, scheduler, dispatcher, result channel, LLM gateway, workers, API)
 - `hexbee-kernel`
-- `hexbee-store`
+- `hexbee-store` (campaign files)
 - `hexbee-provider`
+- `hexbee-mcp` (MCP client; user-configured stdio servers)
 - `hexbee-hex-rpg`
-- later `hexbee-hex-mail`
+- later `hexbee-hex-mail` / doorbell hex modules on the daemon
 
 User `hexes/` directory so third-party games do not require a rebuild once the hook story is real.
+
+### 18.1 Multi-program shape
+
+HexBee is a control-plane daemon plus interfaces and extended hardware:
+
+| Piece | Role | Status |
+|---|---|---|
+| Daemon / service | Always-on hub; owns truth, grants, SQLite commit, scheduling | Stage 2 spine |
+| Scheduler | What work runs and when (priority, deps, retry, cancel) | Stage 2 spine |
+| Dispatcher | Where work runs (worker capabilities, hardware capacity) | Stage 2 spine |
+| Result channel | Completion, errors, progress, health, cancel acks | Stage 2 spine |
+| LLM gateway | Model selection, budgets, provider routing, lifecycle | Stage 2 spine |
+| Workers | Inference / encode / vision execute only; no authoritative DB writes | Stage 2 spine |
+| Local REPL / GUI client | Thin UI: status, event log, locks, hex control | REPL + thin client |
+| Android kiosk | Extended hardware: camera, mic, doorbell events/clips | Stage 2 stub |
+| **MCP client** | Outward tool ecosystem under the gate | Shipped |
+| HexBee RPC / localhost API | Control plane between HexBee programs and devices | Stage 2 spine |
+
+MCP is enough for external tools. It is not the bus between HexBee’s own clients. Companions speak HexBee API/RPC into the daemon; the daemon may then call MCP outward.
 
 **License:** MIT. People should slide in games and fork organs. Apache-2.0 is the alternative if a patent grant matters later. Lean MIT.
 

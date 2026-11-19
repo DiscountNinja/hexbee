@@ -1,0 +1,17 @@
+# Place in The Blackfall Citadel.
+id: S
+name: Escaped Cell
+description: The cell you forced open. Rusty chains, iron bars, and torchlight. The cell block waits beyond.
+exits:
+  - target: CB1
+    lock:
+      key: dungeon key
+      lockpick_dc: 12
+  - CB2
+props:
+  - Rusty chains
+  - Rusty Iron Bars
+  - Torches
+main: null
+occupants: []
+flags: {}

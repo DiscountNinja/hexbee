@@ -1,5 +1,6 @@
 id = "groll"
 name = "Groll"
+sex = "male"
 temperament = "rude, guarded"
 description = "Dragon newt patron in a cloak. Hard to see. Knows the storage room password switch."
 voice = "gravelly, dismissive"

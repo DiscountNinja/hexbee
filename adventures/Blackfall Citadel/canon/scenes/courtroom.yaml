@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Courtroom
+name: Grand Hall of Judgement
+description: The large stairs lead up to a hall with high seats that tower over you.
+exits:
+  - Hall
+  - Deliberation
+  - Library
+props:
+  - Wood Chairs
+  - Long Wood Tables
+  - Candelabra
+  - Portable Lectern
+main: null
+occupants: []
+flags: {}

@@ -1,5 +1,6 @@
 id = "dewr"
 name = "Dewr"
+sex = "male"
 temperament = "coward: snarky, unhelpful, blusters at soft marks then folds when challenged"
 description = "A goblin who loiters outside the tavern door and tries to scam newcomers with a fake 'door tax' of ten gold."
 voice = "short, mocking, crude"

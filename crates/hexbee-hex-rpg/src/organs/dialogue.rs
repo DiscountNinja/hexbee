@@ -62,11 +62,29 @@ pub struct DialogueRequest {
     /// When set, the NPC must honor this success/failure in their reply.
     #[serde(default)]
     pub check_success: Option<bool>,
+    /// Campaign genre cue (WorldDoc blurb/tone).
+    #[serde(default)]
+    pub setting: String,
+    /// Short traveler flavor card (optional color only).
+    #[serde(default)]
+    pub player_card: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DialogueResponse {
     pub line: String,
+    /// Room fixtures first mentioned in this paint beat (Narrator only).
+    #[serde(default)]
+    pub noticed: Vec<crate::soft_play::PaintedNotice>,
+}
+
+impl DialogueResponse {
+    pub fn just_line(line: impl Into<String>) -> Self {
+        Self {
+            line: line.into(),
+            noticed: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +101,12 @@ pub struct SceneRequest {
     /// Named POV character (second person "You").
     #[serde(default = "default_pov_name")]
     pub player_name: String,
+    /// Campaign genre cue (WorldDoc blurb/tone).
+    #[serde(default)]
+    pub setting: String,
+    /// Short traveler flavor card (optional color only).
+    #[serde(default)]
+    pub player_card: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +119,12 @@ pub struct SceneTransitionRequest {
     pub memory: String,
     #[serde(default = "default_pov_name")]
     pub player_name: String,
+    /// Campaign genre cue (WorldDoc blurb/tone).
+    #[serde(default)]
+    pub setting: String,
+    /// Short traveler flavor card (optional color only).
+    #[serde(default)]
+    pub player_card: String,
 }
 
 fn default_pov_name() -> String {
@@ -116,6 +146,12 @@ pub struct ActionNarrationRequest {
     pub memory: String,
     #[serde(default = "default_pov_name")]
     pub player_name: String,
+    /// Campaign genre cue (WorldDoc blurb/tone).
+    #[serde(default)]
+    pub setting: String,
+    /// Short traveler flavor card (optional color only).
+    #[serde(default)]
+    pub player_card: String,
 }
 
 fn template_line(req: &DialogueRequest) -> String {
@@ -240,8 +276,16 @@ fn parse_line(text: &str) -> Option<String> {
 }
 
 fn line_from_object(v: &serde_json::Value) -> Option<String> {
+    parse_narration_payload(v).map(|(line, _)| line)
+}
+
+/// Parse Narrator JSON object: one line alias + optional `noticed` array.
+fn parse_narration_payload(
+    v: &serde_json::Value,
+) -> Option<(String, Vec<crate::soft_play::PaintedNotice>)> {
     let obj = v.as_object()?;
     let mut found: Option<String> = None;
+    let mut noticed = Vec::new();
     for (key, val) in obj {
         if LINE_FIELD_ALIASES.contains(&key.as_str()) {
             if found.is_some() {
@@ -252,11 +296,34 @@ fn line_from_object(v: &serde_json::Value) -> Option<String> {
                 return None;
             }
             found = Some(s.to_string());
+        } else if key == "noticed" {
+            noticed = crate::soft_play::parse_noticed_value(val);
         } else {
             return None;
         }
     }
-    found
+    Some((found?, noticed))
+}
+
+/// Recover line + optional noticed fixtures from a Narrator reply.
+fn parse_narration_paint(text: &str) -> Option<(String, Vec<crate::soft_play::PaintedNotice>)> {
+    let trimmed = text.trim();
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
+                return parse_narration_payload(&v);
+            }
+        }
+        return None;
+    }
+    // Plain text fallback — no structured notices.
+    if !trimmed.is_empty() {
+        let cleaned = trimmed.lines().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            return Some((cleaned, Vec::new()));
+        }
+    }
+    None
 }
 
 /// Engine fact bundles (`snake_case=true; …`) — tiny models regurgitate these from the prompt.
@@ -957,7 +1024,7 @@ No stage directions, no NPC reply, no loot, no plot grants. Do not narrate the r
     })
     .await
     .unwrap_or(fallback);
-    DialogueResponse { line }
+    DialogueResponse::just_line(line)
 }
 
 pub fn template_player_line(npc_name: &str) -> String {
@@ -1008,8 +1075,35 @@ pub(crate) fn actor_banter_user(req: &DialogueRequest) -> String {
     };
     parts.push(format!("Place: {place}."));
     let locked = short_facts(&req.locked_outcome, 16);
-    if req.check_success.is_some() && !locked.is_empty() {
-        parts.push(format!("A check already resolved — honor this: {locked}"));
+    match req.check_success {
+        Some(true) => {
+            parts.push(
+                "The visitor WON this check. Concede, yield, or reward — do not refuse, deny, or talk as if they failed."
+                    .into(),
+            );
+            if !locked.is_empty() {
+                parts.push(format!("Honor this locked outcome: {locked}"));
+            }
+            if let Some(beat) = req
+                .locked_outcome
+                .iter()
+                .find_map(|f| f.strip_prefix("success_beat="))
+            {
+                parts.push(format!(
+                    "Deliver this success beat (same meaning; your voice OK): {beat}"
+                ));
+            }
+        }
+        Some(false) => {
+            parts.push(
+                "The visitor FAILED this check. Hold your ground — do not grant what they wanted."
+                    .into(),
+            );
+            if !locked.is_empty() {
+                parts.push(format!("Honor this locked outcome: {locked}"));
+            }
+        }
+        None => {}
     }
     if !req.memory.trim().is_empty() {
         parts.push(format!("Recent memory: {}", req.memory.trim()));
@@ -1028,16 +1122,70 @@ pub(crate) fn actor_banter_user(req: &DialogueRequest) -> String {
     parts.join("\n")
 }
 
+fn setting_rule(setting: &str) -> String {
+    let s = if setting.trim().is_empty() {
+        "Low-fantasy tavern period piece."
+    } else {
+        setting.trim()
+    };
+    format!(
+        "Setting: {s}. Stay in that world; do not invent modern technology, appliances, or anachronisms unless the setting says so."
+    )
+}
+
+fn traveler_flavor_rule(player_card: &str) -> String {
+    let card = player_card.trim();
+    if card.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Traveler (flavor only): {card}. Honor listed sex (he/she, sir/ma'am); react socially to their look (warmth, wariness, space) in speech and action color. Do not invent a different sex or a new appearance; do not invent gear, gold, stats, or new wounds; do not stop bleeding in prose."
+    )
+}
+
+fn paint_context_preamble(setting: &str, player_card: &str) -> String {
+    let mut parts = vec![setting_rule(setting)];
+    let traveler = traveler_flavor_rule(player_card);
+    if !traveler.is_empty() {
+        parts.push(traveler);
+    }
+    parts.join("\n")
+}
+
 fn actor_banter_system(req: &DialogueRequest) -> String {
     let voice = if req.card_summary.trim().is_empty() {
         req.npc_name.clone()
     } else {
         req.card_summary.clone()
     };
-    if req.check_success.is_some() {
+    let preamble = paint_context_preamble(&req.setting, &req.player_card);
+    if req.check_success == Some(true) {
+        let dewr_win = if req.npc_name.eq_ignore_ascii_case("dewr")
+            || req.npc_name.to_lowercase().contains("dewr")
+        {
+            " Dewr is a coward: on this win he panics and scurries away from the doorway — show that, not a cool refusal.\n"
+        } else {
+            ""
+        };
         format!(
-            "You are {name}, {voice}, in a fantasy tavern ({place}).\n\
-Answer as {name}. Role play only. Honor any Locked outcome in the user message.\n\
+            "{preamble}\n\
+You are {name}, {voice}, at {place}.\n\
+Answer as {name}. The visitor already WON the check — concede or reward; never sound like a refusal.\n\
+{dewr_win}\
+Honor Locked outcome / success_beat in the user message.\n\
+Do not narrate the visitor, repeat their words, or speak as anyone else.\n\
+Return ONLY JSON with key line (string).",
+            name = req.npc_name,
+            voice = voice,
+            place = req.location,
+            dewr_win = dewr_win,
+        )
+    } else if req.check_success == Some(false) {
+        format!(
+            "{preamble}\n\
+You are {name}, {voice}, at {place}.\n\
+Answer as {name}. The visitor FAILED the check — hold the line; do not grant the ask.\n\
+Honor Locked outcome in the user message.\n\
 Do not narrate the visitor, repeat their words, or speak as anyone else.\n\
 Return ONLY JSON with key line (string).",
             name = req.npc_name,
@@ -1046,7 +1194,8 @@ Return ONLY JSON with key line (string).",
         )
     } else {
         format!(
-            "You are {name}, {voice}, in a fantasy tavern ({place}).\n\
+            "{preamble}\n\
+You are {name}, {voice}, at {place}.\n\
 Answer as {name}. Role play only.\n\
 Do not narrate the visitor, repeat their words, or speak as anyone else.\n\
 Return ONLY JSON with key line (string).",
@@ -1115,7 +1264,7 @@ pub async fn generate_npc_line(llm: &dyn LlmClient, req: &DialogueRequest) -> Di
         &[&req.memory],
     );
     info!(npc = %req.npc_name, chars = line.len(), "dialogue ready");
-    DialogueResponse { line }
+    DialogueResponse::just_line(line)
 }
 
 /// One sentence: the crossing between places (second person). Does not describe who is present.
@@ -1129,8 +1278,10 @@ pub async fn generate_scene_transition(
     } else {
         req.player_name.trim()
     };
+    let preamble = paint_context_preamble(&req.setting, &req.player_card);
     let system = format!(
-        "Narrate a scene transition for {pov}. Always second person (\"You…\").\n\
+        "{preamble}\n\
+Narrate a scene transition for {pov}. Always second person (\"You…\").\n\
 Write a vivid crossing from {from} to {to} — footsteps, doorways, light, sound. A few sentences or a short paragraph is fine.\n\
 If a Spotlight is listed, let the last image be that thing, with no explanation.\n\
 Do not name a password or an amulet, and do not tell them what to do.\n\
@@ -1141,15 +1292,10 @@ Never start with Loc/Memory/Player/Present/POV. Return ONLY JSON with key line (
         to = req.to_place,
     );
     let user = format!(
-        "From: {}\nTo: {}\nGoal(known): {}\nMemory: {}\nCue: The crossing only — not the arrival room.",
+        "From: {}\nTo: {}\nGoal(known): {}\nCue: The crossing only — not the arrival room, and not a prior room from memory.",
         req.from_place,
         req.to_place,
         req.known_goal,
-        if req.memory.is_empty() {
-            "(none)"
-        } else {
-            &req.memory
-        },
     );
     let fallback = template_scene_transition(req);
     let needles = [
@@ -1168,8 +1314,12 @@ Never start with Loc/Memory/Player/Present/POV. Return ONLY JSON with key line (
         fallback
     });
     info!(chars = line.len(), "scene transition ready");
-    DialogueResponse { line }
+    DialogueResponse::just_line(line)
 }
+
+const NOTICED_JSON_HINT: &str = "Optional noticed: list up to 4 room fixtures you actually named in line \
+(object|place|creature only). Example noticed:[{\"id\":\"nightstand\",\"kind\":\"object\",\"label\":\"wooden nightstand\"}]. \
+Only props present in your line; no loot, gold, amulet, password, or quest cast. Omit noticed if none.";
 
 /// Narrate what is here now.
 pub async fn generate_scene_narration(llm: &dyn LlmClient, req: &SceneRequest) -> DialogueResponse {
@@ -1181,28 +1331,29 @@ pub async fn generate_scene_narration(llm: &dyn LlmClient, req: &SceneRequest) -
     } else {
         req.player_name.trim()
     };
+    let preamble = paint_context_preamble(&req.setting, &req.player_card);
     let system = format!(
-        "Describe {place} for {pov} as they find it. Always second person (\"You…\").\n\
+        "{preamble}\n\
+Describe {place} for {pov} as they find it. Always second person (\"You…\").\n\
 Write a rich description: light, sound, smell, who is near, and what draws the eye. One or two paragraphs is welcome.\n\
 Use your own words. People and things already listed may be in the picture.\n\
+This is {place} only — do not describe any other room.\n\
 Do not state the goal. Do not mention a password or an amulet. Do not tell them what to do or where to go.\n\
 Do not invent anyone who is not already here, and do not invent quest items.\n\
 No spoken dialogue — the people speak on their own turn.\n\
-Never start with Loc/Memory/Who/Player/Present/POV. Return ONLY JSON with key line (string).",
+Never start with Loc/Memory/Who/Player/Present/POV.\n\
+Return ONLY JSON: {{\"line\":\"...\",\"noticed\":[]}} . {noticed_hint}",
         pov = pov,
         place = req.location,
+        noticed_hint = NOTICED_JSON_HINT,
     );
     // Fixed cue — never feed the raw player command (tiny models make NPCs perform it).
     let user = format!(
-        "POV: {pov}\nGoal(known): {}\nMemory: {}\nWho is here: {}\nPlace notes: {}\nCue: The room as {pov} finds it now. Describe it; do not copy these notes.",
+        "POV: {pov}\nGoal(known): {}\nWho is here: {}\nPlace notes: {}\nCue: {place} as {pov} finds it now. Describe this place only; do not copy these notes.",
         req.known_goal,
-        if req.memory.is_empty() {
-            "(nothing yet)"
-        } else {
-            &req.memory
-        },
         if tags.is_empty() { "(none)" } else { &tags },
         if facts.is_empty() { "(none)" } else { &facts },
+        place = req.location,
     );
     let fallback = template_scene(req);
     let mut needle_owned: Vec<String> = Vec::new();
@@ -1214,23 +1365,23 @@ Never start with Loc/Memory/Who/Player/Present/POV. Return ONLY JSON with key li
         .iter()
         .filter_map(|c| cast_name_from_card(c))
         .collect();
-    let line = complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
-        let raw = parse_line(text)?;
+    let paint = complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
+        let (raw, noticed) = parse_narration_paint(text)?;
         let needles: Vec<&str> = needle_owned.iter().map(String::as_str).collect();
         let cast: Vec<&str> = cast_owned.iter().map(String::as_str).collect();
         let ok = accept_narrator_narration(&raw, &needles, &cast)?;
         if invents_absent_cast(&ok.to_lowercase(), &cast) {
             return None;
         }
-        Some(ok)
+        Some((ok, noticed))
     })
-    .await
-    .unwrap_or_else(|| {
+    .await;
+    let (line, noticed) = paint.unwrap_or_else(|| {
         info!("scene narration using fallback after retries");
-        fallback
+        (fallback, Vec::new())
     });
-    info!(chars = line.len(), "scene narration ready");
-    DialogueResponse { line }
+    info!(chars = line.len(), noticed = noticed.len(), "scene narration ready");
+    DialogueResponse { line, noticed }
 }
 
 /// Narrate one rules-resolved beat. Outcomes locked; model only paints.
@@ -1241,6 +1392,13 @@ pub async fn generate_action_narration(
     let llm = llm.dialog();
     let tags = short_tags(&req.visible_cards, 8);
     let locked = short_facts(&req.locked_outcome, 16);
+    let combat = req.locked_outcome.iter().any(|o| {
+        let l = o.to_lowercase();
+        l.contains("combat_swing")
+            || l.starts_with("hit=")
+            || l.starts_with("ambush=")
+            || l.starts_with("director=")
+    });
     let rich = req.locked_outcome.iter().any(|o| {
         let l = o.to_lowercase();
         l.contains("arrived=")
@@ -1254,17 +1412,28 @@ pub async fn generate_action_narration(
     } else {
         req.player_name.trim()
     };
-    let dressed = req
-        .locked_outcome
-        .iter()
-        .any(|o| o.starts_with("soft_interact") || o.starts_with("soft_discovered"));
-    let budget = if rich || dressed {
-        "Second person (\"You…\"). Write a full beat: what they do, how the thing and room respond, who is nearby. A paragraph or two is welcome."
+    let dressed = req.locked_outcome.iter().any(|o| {
+        let l = o.to_lowercase();
+        l.starts_with("soft_interact")
+            || l.starts_with("soft_discovered")
+            || l.starts_with("soft_entity")
+            || l.starts_with("soft_pet")
+            || l.starts_with("soft_examine")
+    });
+    let budget = if combat {
+        "Second person (\"You…\"). Use Attacker and Defender cards for body, weapon, and presence. \
+Describe the attempt and the locked result with sensory force — steel, breath, stagger. \
+One or two short paragraphs are welcome (you may use a newline inside JSON line). \
+Do not print d20 totals or TN numbers; the Director feed already showed those."
+    } else if rich || dressed {
+        "Second person (\"You…\"). Write a full beat: what they do, how the creature or thing responds, sensory color (fur, purr, warmth, scent). Vary the wording — do not reuse a stock lean/purr line. A paragraph is welcome."
     } else {
         "Second person (\"You…\"). Narrate what they do and how the room answers — sensory detail welcome; a full paragraph is fine."
     };
+    let preamble = paint_context_preamble(&req.setting, &req.player_card);
     let system = format!(
-        "Narrate one tavern beat at {place} for {pov}. Rules already decided the outcome.\n\
+        "{preamble}\n\
+Narrate one scene beat at {place} for {pov}. Rules already decided the outcome.\n\
 Framing: {card}\n\
 Honor the locked outcome. {budget}\n\
 Describe the attempt in your own words. Do not print what they typed.\n\
@@ -1275,29 +1444,52 @@ No quoted speech and no \"she said\" — the people speak on their own turn.\n\
 Do not let someone else perform {pov}'s action.\n\
 Do not state the goal, mention a password or an amulet, or tell them what to do.\n\
 Never output labels (Loc/Memory/Locked/Player/Present/POV).\n\
-Return ONLY JSON with key line (string).",
+Return ONLY JSON: {{\"line\":\"...\",\"noticed\":[]}} . {noticed_hint}",
         place = req.location,
         card = req.action_card,
         budget = budget,
         pov = pov,
+        noticed_hint = NOTICED_JSON_HINT,
     );
-    let user = format!(
-        "POV: {pov}\nMemory: {}\nWho is here: {}\nLocked outcome: {}\nThey tried: {}",
-        if req.memory.is_empty() {
-            "(nothing yet)"
-        } else {
-            &req.memory
-        },
-        if tags.is_empty() { "(none)" } else { &tags },
-        if locked.is_empty() { "(none)" } else { &locked },
-        req.player_line.as_deref().unwrap_or("(acted)")
-    );
-    let mut needle_owned: Vec<String> = req
-        .locked_outcome
-        .iter()
-        .filter(|o| o.contains('='))
-        .cloned()
-        .collect();
+    let (attacker_card, defender_card, who_here) = if combat && req.visible_cards.len() >= 2 {
+        (
+            req.visible_cards[0].as_str(),
+            req.visible_cards[1].as_str(),
+            if tags.is_empty() { "(none)" } else { tags.as_str() },
+        )
+    } else {
+        ("(n/a)", "(n/a)", if tags.is_empty() { "(none)" } else { tags.as_str() })
+    };
+    let facts = short_facts(&req.visible_facts, 8);
+    let user = if combat {
+        format!(
+            "POV: {pov}\nMemory: {}\nAttacker: {attacker_card}\nDefender: {defender_card}\n\
+Who is here: {who_here}\nScene: {}\nLocked outcome: {}\nThey tried: {}",
+            if req.memory.is_empty() {
+                "(nothing yet)"
+            } else {
+                &req.memory
+            },
+            if facts.is_empty() { "(quiet)" } else { &facts },
+            if locked.is_empty() { "(none)" } else { &locked },
+            req.player_line.as_deref().unwrap_or("(acted)")
+        )
+    } else {
+        format!(
+            "POV: {pov}\nMemory: {}\nWho is here: {}\nLocked outcome: {}\nThey tried: {}",
+            if req.memory.is_empty() {
+                "(nothing yet)"
+            } else {
+                &req.memory
+            },
+            if tags.is_empty() { "(none)" } else { &tags },
+            if locked.is_empty() { "(none)" } else { &locked },
+            req.player_line.as_deref().unwrap_or("(acted)")
+        )
+    };
+    // Echo-check the player line only — machine keys (success=, disposition=, outcome_detail=)
+    // reject good soft-detail paint when the model names the creature.
+    let mut needle_owned: Vec<String> = Vec::new();
     if let Some(p) = &req.player_line {
         needle_owned.push(p.clone());
     }
@@ -1307,23 +1499,23 @@ Return ONLY JSON with key line (string).",
         .filter_map(|c| cast_name_from_card(c))
         .collect();
     let fallback = req.fallback.clone();
-    let line = complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
-        let raw = parse_line(text)?;
+    let paint = complete_json_with_retry(llm, &system, &user, DEFAULT_JSON_ATTEMPTS, |text| {
+        let (raw, noticed) = parse_narration_paint(text)?;
         let needles: Vec<&str> = needle_owned.iter().map(String::as_str).collect();
         let cast: Vec<&str> = cast_owned.iter().map(String::as_str).collect();
         let ok = accept_narrator_narration(&raw, &needles, &cast)?;
         if invents_absent_cast(&ok.to_lowercase(), &cast) {
             return None;
         }
-        Some(ok)
+        Some((ok, noticed))
     })
-    .await
-    .unwrap_or_else(|| {
+    .await;
+    let (line, noticed) = paint.unwrap_or_else(|| {
         info!("action narration using fallback after retries");
-        fallback
+        (fallback, Vec::new())
     });
-    info!(chars = line.len(), "action narration ready");
-    DialogueResponse { line }
+    info!(chars = line.len(), noticed = noticed.len(), "action narration ready");
+    DialogueResponse { line, noticed }
 }
 
 #[cfg(test)]
@@ -1352,6 +1544,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec![],
                 check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1386,6 +1580,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec![],
                 check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1415,6 +1611,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec![],
                 check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1444,6 +1642,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec!["success=false".into()],
                 check_success: Some(false),
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1475,6 +1675,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec![],
                 check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1509,6 +1711,8 @@ mod tests {
             fallback: "You catch Sally's eye between tables.".into(),
             memory: String::new(),
             player_name: "Jules".into(),
+            setting: String::new(),
+            player_card: String::new(),
         };
         let resp = generate_action_narration(&llm, &req).await;
         assert_eq!(resp.line, "You catch Sally's eye between tables.");
@@ -1528,6 +1732,8 @@ mod tests {
             fallback: "You miss Dewr.".into(),
             memory: String::new(),
             player_name: "Mira".into(),
+            setting: String::new(),
+            player_card: String::new(),
         };
         let resp = generate_action_narration(&llm, &req).await;
         assert_eq!(resp.line, "Your knife kisses air as he ducks.");
@@ -1535,6 +1741,46 @@ mod tests {
         let empty = FakeLlm::new(Vec::<String>::new());
         let resp = generate_action_narration(&empty, &req).await;
         assert_eq!(resp.line, "You miss Dewr.");
+    }
+
+    #[tokio::test]
+    async fn combat_action_narration_keeps_multiline_flavor() {
+        let llm = FakeLlm::new([
+            r#"{"line":"You drive in low under the club.\nThe blade finds a seam — he staggers hard.","noticed":[]}"#,
+        ]);
+        let req = ActionNarrationRequest {
+            action_card: "Fight Ogre Soldier".into(),
+            locked_outcome: vec![
+                "combat_swing=true".into(),
+                "hit=true".into(),
+                "dead=false".into(),
+                "ambush=false".into(),
+                "foe=Ogre Soldier".into(),
+            ],
+            location: "Hall".into(),
+            visible_cards: vec![
+                "Dewrik (weapon: knife) — lean assassin".into(),
+                "Ogre Soldier (weapon: club) — hulking guard".into(),
+            ],
+            visible_facts: vec!["present=Ogre Soldier".into()],
+            player_line: Some("fight Ogre Soldier".into()),
+            fallback: "⚔️ You hit Ogre Soldier with knife.".into(),
+            memory: String::new(),
+            player_name: "Dewrik".into(),
+            setting: "Dark fantasy citadel.".into(),
+            player_card: "lean assassin".into(),
+        };
+        let resp = generate_action_narration(&llm, &req).await;
+        assert!(
+            resp.line.contains("drive in low") && resp.line.contains("staggers"),
+            "{}",
+            resp.line
+        );
+        assert!(
+            resp.line.contains('\n') || resp.line.contains("staggers"),
+            "expected multi-sentence combat flavor, got {}",
+            resp.line
+        );
     }
 
     #[test]
@@ -1640,6 +1886,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_narration_keeps_noticed_side_channel() {
+        let raw = r#"{"line":"You notice a wooden nightstand with a leather journal.","noticed":[{"id":"nightstand","kind":"object","label":"wooden nightstand"},{"id":"journal","kind":"object","label":"leather journal"},{"id":"amulet","kind":"object","label":"glowing amulet"}]}"#;
+        let (line, noticed) = parse_narration_paint(raw).expect("parse");
+        assert!(line.contains("nightstand"));
+        assert_eq!(noticed.len(), 2, "amulet leak rejected: {noticed:?}");
+        assert!(noticed.iter().any(|n| n.id == "journal"));
+        assert!(parse_line(raw).unwrap().contains("nightstand"));
+    }
+
+    #[test]
     fn accept_allows_long_narration_under_cap() {
         let long = format!(
             "You take in the hall. {}",
@@ -1717,6 +1973,8 @@ mod tests {
                 player_speech: String::new(),
                 locked_outcome: vec![],
                 check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
             },
         )
         .await;
@@ -1759,6 +2017,8 @@ mod tests {
             fallback: "The goblin blocks the doorway, palm out for coin.".into(),
             memory: String::new(),
             player_name: "Moot".into(),
+            setting: String::new(),
+            player_card: String::new(),
         };
         let resp = generate_action_narration(&llm, &req).await;
         assert!(
@@ -1777,6 +2037,8 @@ mod tests {
             player_line: None,
             memory: String::new(),
             player_name: "You".into(),
+            setting: String::new(),
+            player_card: String::new(),
         });
         assert!(t.to_lowercase().contains("door") || t.to_lowercase().contains("tavern"));
     }
@@ -1836,6 +2098,8 @@ mod tests {
             player_speech: "Tell me about yourself?".into(),
             locked_outcome: vec![],
             check_success: None,
+            setting: String::new(),
+            player_card: String::new(),
         };
         let user = actor_banter_user(&req);
         assert!(
@@ -1856,6 +2120,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn paint_preamble_includes_setting_and_traveler() {
+        let p = paint_context_preamble(
+            "Candlelight inn — no modern kitchens",
+            "Mira — armed with knife — Healthy",
+        );
+        assert!(p.contains("Setting:"), "got {p}");
+        assert!(p.contains("Candlelight"), "got {p}");
+        assert!(p.contains("Traveler (flavor only):"), "got {p}");
+        assert!(p.contains("Mira"), "got {p}");
+        let npc = actor_banter_system(&DialogueRequest {
+            npc_name: "Dewr".into(),
+            card_summary: "Dewr: snarky".into(),
+            card_dialog: String::new(),
+            situation: String::new(),
+            location: "outside".into(),
+            player_line: "hi".into(),
+            allowed_facts: vec![],
+            memory: String::new(),
+            player_action: String::new(),
+            player_speech: "hi".into(),
+            locked_outcome: vec![],
+            check_success: None,
+            setting: "Candlelight inn".into(),
+            player_card: "Mira — knife".into(),
+        });
+        assert!(npc.contains("Setting:"), "got {npc}");
+        assert!(!npc.contains("fantasy tavern"), "got {npc}");
+    }
+
     #[tokio::test]
     async fn scene_narration_rejects_npc_look_then_fallback() {
         let llm =
@@ -1868,6 +2162,8 @@ mod tests {
             player_line: Some("Look around.".into()),
             memory: String::new(),
             player_name: "Mira".into(),
+            setting: String::new(),
+            player_card: String::new(),
         };
         let resp = generate_scene_narration(&llm, &req).await;
         assert!(

@@ -41,6 +41,12 @@ pub trait HexModule: Send {
     fn sticky_header(&self, campaign: &Campaign, _include_intro: bool) -> Vec<String> {
         self.scene_header(campaign)
     }
+    /// New-game briefing prose (pack `intro.md` or hex fallback). Empty → skip paging.
+    fn intro_prose(&self) -> String {
+        String::new()
+    }
+    /// Mark briefing as already shown (CLI paged it).
+    fn mark_intro_shown(&mut self) {}
     fn status_footer(&self, _campaign: &Campaign) -> String {
         String::new()
     }
@@ -83,6 +89,14 @@ pub trait HexModule: Send {
         None
     }
     fn is_over(&self) -> bool;
+    /// True when [`is_over`] and the ending was a victory (for outro paging).
+    fn victory_ended(&self) -> bool {
+        false
+    }
+    /// Authored victory prose for CLI pagination.
+    fn victory_outro_text(&self) -> String {
+        String::new()
+    }
     /// Rebuild in-memory play state from the (already reset) campaign.
     fn reset(&mut self, campaign: &Campaign) {
         let _ = campaign;
@@ -91,6 +105,18 @@ pub trait HexModule: Send {
     fn set_player_name(&mut self, _name: &str) {}
     fn player_name(&self) -> String {
         "You".into()
+    }
+    /// True when PC look/description is empty.
+    fn look_is_blank(&self) -> bool {
+        false
+    }
+    fn set_player_look(&mut self, _look: &str) {}
+    /// Death/defeat recap when the scene is already over (no HP wording).
+    fn death_recap_lines(
+        &mut self,
+        _llm: Option<&dyn LlmClient>,
+    ) -> Vec<String> {
+        Vec::new()
     }
     /// Apply a full character build (abilities + skills) after chargen.
     fn apply_character_build(&mut self, _build_json: &serde_json::Value) -> Result<(), String> {
@@ -103,4 +129,10 @@ pub trait HexModule: Send {
     fn operator_dict(&self) -> Option<String> {
         None
     }
+    /// Operator `view card <subject>` — PC or NPC/creature debug dump.
+    fn operator_view_card(&self, _subject: &str) -> Option<String> {
+        None
+    }
+    /// Live combat / beat sink: (new lines, status footer). CLI flushes and pauses.
+    fn set_beat_hook(&mut self, _hook: Option<Box<dyn FnMut(&[String], &str) + Send>>) {}
 }

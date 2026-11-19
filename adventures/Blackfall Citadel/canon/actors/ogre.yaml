@@ -1,0 +1,29 @@
+id: Ogre
+name: Ogre Soldier
+player_controllable: false
+voice: Simpleton, broken british.
+traits:
+  - dumb
+  - strong
+  - huge
+  - clumsy
+stats:
+  hp: 8
+  max_hp: 8
+inventory: [ Wood Chestplate, loincloth ]
+flags: [ slow, clumsy, dumb]
+known_facts: [ Foot soldier of Blackfall]
+relationships: { Antagonist }
+temperament: dumb, clumsy
+description: An Ogre gard
+weapon: Giant club
+weapon_damage: crush
+weapon_reach: long
+likes: [ tormenting lesser creatures ]
+taboos:
+  - big words
+  - bordom
+progress:
+  exp_pool: 20
+  exp_per_beat: 1
+  max_grants: 10

@@ -130,6 +130,20 @@ const PROPS: &[SceneProp] = &[
         available: |_| true,
     },
     SceneProp {
+        id: "hall_panel_sealed",
+        label: "proud wall panel, seal unbroken",
+        layer: PropLayer::Furniture,
+        location: Location::MainHall,
+        available: |w| w.player.noticed_storage_seal && !w.player.storage_seal_broken,
+    },
+    SceneProp {
+        id: "hall_panel_open",
+        label: "ajar wall panel, seal broken",
+        layer: PropLayer::Furniture,
+        location: Location::MainHall,
+        available: |w| w.player.storage_seal_broken,
+    },
+    SceneProp {
         id: "hall_beams",
         label: "soot-stained beams",
         layer: PropLayer::Fixture,
@@ -151,6 +165,13 @@ const PROPS: &[SceneProp] = &[
         available: |w| w.sword_offer_available && !w.sword_offer_taken,
     },
     SceneProp {
+        id: "kitchen_hall_door",
+        label: "hall door",
+        layer: PropLayer::Furniture,
+        location: Location::Kitchen,
+        available: |_| true,
+    },
+    SceneProp {
         id: "kitchen_smell",
         label: "stew smell",
         layer: PropLayer::Noticeable,
@@ -169,6 +190,13 @@ const PROPS: &[SceneProp] = &[
         label: "food for sale",
         layer: PropLayer::Furniture,
         location: Location::Kitchen,
+        available: |_| true,
+    },
+    SceneProp {
+        id: "upstairs_stairs",
+        label: "stairs down",
+        layer: PropLayer::Furniture,
+        location: Location::Upstairs,
         available: |_| true,
     },
     SceneProp {
@@ -303,6 +331,10 @@ pub fn travel_exit(world: &WorldState, text: &str) -> Option<Location> {
 fn exit_leads_to(here: Location, label: &str) -> Option<Location> {
     let label = label.to_lowercase();
     if label.contains("stairs") {
+        // Hall has "stairs up"; upstairs has "stairs down". Prefer the label, then here.
+        if label.contains("down") || here == Location::Upstairs {
+            return Some(Location::MainHall);
+        }
         return Some(Location::Upstairs);
     }
     if label.contains("kitchen") {
@@ -383,8 +415,16 @@ pub fn interactables_for_location(world: &WorldState) -> Vec<&'static str> {
     out
 }
 
-pub fn scene_has_animals(world: &WorldState, scene: &SceneCoordinator, doc: &WorldDoc) -> bool {
+pub fn scene_has_animals(
+    world: &WorldState,
+    scene: &SceneCoordinator,
+    doc: &WorldDoc,
+    soft: &hexbee_store::SoftSave,
+) -> bool {
     if doc.discovered_has_animals(world) {
+        return true;
+    }
+    if !crate::soft_play::creature_interests_at(soft, world.location).is_empty() {
         return true;
     }
     if world.location == Location::Outside {
@@ -447,20 +487,35 @@ pub fn detect_missing_entity(
     world: &WorldState,
     scene: &SceneCoordinator,
     doc: &WorldDoc,
+    soft: &hexbee_store::SoftSave,
 ) -> Option<String> {
     let lower = normalized.trim().to_lowercase();
     if lower.is_empty() {
         return None;
     }
 
+    // Already on Present / discovered — not missing (even if a twin canon flag is still dark).
+    if doc.match_discovered_interaction(world, &lower).is_some() {
+        return None;
+    }
+    // Soft scene creatures (seeded kitty, etc.) are addressable even before soft-flag discover.
+    if crate::soft_play::line_targets_soft_creature(soft, world.location, &lower) {
+        return None;
+    }
+
     if is_entity_directed_action(&lower) {
         if let Some(label) = doc.undiscovered_action_target(world, scene, &lower) {
+            // Don't call a present soft creature "missing" because a twin flag is still dark.
+            if scene_has_animals(world, scene, doc, soft) && mentions_any(&lower, &["kitty", "kitten", "cat", "cats", "pets", "pet", "animals", "animal"])
+            {
+                return None;
+            }
             return Some(label);
         }
     }
 
     if mentions_any(&lower, &["kitty", "kitten", "cat", "cats"])
-        && !scene_has_animals(world, scene, doc)
+        && !scene_has_animals(world, scene, doc, soft)
     {
         let label = if mentions_any(&lower, &["kitty", "kitten"]) {
             "kitty"
@@ -469,12 +524,12 @@ pub fn detect_missing_entity(
         };
         return Some(label.into());
     }
-    if mentions_any(&lower, &["pets", "pet"]) && !scene_has_animals(world, scene, doc) {
+    if mentions_any(&lower, &["pets", "pet"]) && !scene_has_animals(world, scene, doc, soft) {
         return Some("pets".into());
     }
     if mentions_any(&lower, &["animals", "animal"])
         && !is_room_question(&lower)
-        && !scene_has_animals(world, scene, doc)
+        && !scene_has_animals(world, scene, doc, soft)
     {
         return Some("animals".into());
     }
@@ -575,6 +630,7 @@ pub fn room_presence_answer(
     world: &WorldState,
     scene: &SceneCoordinator,
     doc: &WorldDoc,
+    soft: &hexbee_store::SoftSave,
 ) -> Option<String> {
     if !is_room_question(lower) {
         return None;
@@ -588,17 +644,22 @@ pub fn room_presence_answer(
         if let Some(ans) = doc.discovered_room_answer(world, lower) {
             return Some(ans);
         }
-        if scene_has_animals(world, scene, doc) {
-            let animal = scene
-                .ambient_here(world.location)
-                .iter()
-                .find(|a| {
-                    let id = a.id.to_lowercase();
-                    let name = a.card.name.to_lowercase();
-                    id.contains("dog") || name.contains("dog")
+        if scene_has_animals(world, scene, doc, soft) {
+            let animal = crate::soft_play::creature_interests_at(soft, world.location)
+                .first()
+                .map(|i| i.label.clone())
+                .or_else(|| {
+                    scene.ambient_here(world.location).iter().find_map(|a| {
+                        let id = a.id.to_lowercase();
+                        let name = a.card.name.to_lowercase();
+                        if id.contains("dog") || name.contains("dog") || name.contains("cat") {
+                            Some(a.card.name.clone())
+                        } else {
+                            None
+                        }
+                    })
                 })
-                .map(|a| a.card.name.clone())
-                .unwrap_or_else(|| "something".into());
+                .unwrap_or_else(|| "a creature".into());
             return Some(format!("Yes — {animal}."));
         }
         return Some("No animals here.".into());
@@ -805,16 +866,41 @@ mod tests {
     }
 
     #[test]
+    fn stairs_from_upstairs_lead_to_hall() {
+        let mut world = WorldState::default();
+        world.location = Location::Upstairs;
+        let ways = ways_out(&world);
+        assert!(
+            ways.iter().any(|w| w.contains("stairs")),
+            "upstairs must list stairs down, got {ways:?}"
+        );
+        assert_eq!(
+            travel_exit(&world, "Go down stairs."),
+            Some(Location::MainHall)
+        );
+        assert_eq!(
+            travel_exit(&world, "go down the stairs"),
+            Some(Location::MainHall)
+        );
+        assert_eq!(
+            Location::parse_from_text("Go down stairs."),
+            Some(Location::MainHall)
+        );
+    }
+
+    #[test]
     fn kitty_missing_until_discovered() {
         let mut w = WorldState::default();
         w.location = Location::MainHall;
         w.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
-        let missing = detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc);
-        assert!(
-            matches!(missing.as_deref(), Some("sleeping" | "kitty")),
-            "undiscovered kitty stays missing, got {missing:?}"
+        let soft = hexbee_store::SoftSave::default();
+        let missing = detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc, &soft);
+        assert_eq!(
+            missing.as_deref(),
+            Some("kitty"),
+            "undiscovered kitty stays missing under its name, got {missing:?}"
         );
     }
 
@@ -825,8 +911,63 @@ mod tests {
         w.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
+        let soft = hexbee_store::SoftSave::default();
         doc.discover(&mut w, &doc.soft_flags[0].id);
-        assert!(detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc).is_none());
+        assert!(detect_missing_entity("i pet the sleeping kitty", &w, &scene, &doc, &soft).is_none());
+        assert!(detect_missing_entity("pet the kitty", &w, &scene, &doc, &soft).is_none());
+    }
+
+    #[test]
+    fn soft_scene_kitty_is_not_missing() {
+        let mut w = WorldState::default();
+        w.location = Location::MainHall;
+        w.player.dewr_scam_cleared = true;
+        let scene = SceneCoordinator::new();
+        let doc = WorldDoc::bundled();
+        let mut soft = hexbee_store::SoftSave::default();
+        soft.upsert_scene(hexbee_store::SoftScene {
+            id: "main_hall".into(),
+            source: hexbee_store::SoftSceneSource::Canon,
+            interests: vec![hexbee_store::SoftInterest {
+                id: "kitty".into(),
+                kind: hexbee_store::SoftInterestKind::Creature,
+                label: "sleeping kitty by the fireplace".into(),
+                r#ref: None,
+            }],
+        });
+        assert!(
+            detect_missing_entity("pet the kitty", &w, &scene, &doc, &soft).is_none(),
+            "soft scene creature must be interactable"
+        );
+    }
+
+    #[test]
+    fn discovered_duplicate_kitty_is_not_missing() {
+        let mut w = WorldState::default();
+        w.location = Location::MainHall;
+        w.player.dewr_scam_cleared = true;
+        let scene = SceneCoordinator::new();
+        let mut doc = WorldDoc::bundled();
+        let soft = hexbee_store::SoftSave::default();
+        // Invented twin still discovered — Present shows it; canon twin may stay dark.
+        let invented = doc
+            .accept_proposal(
+                Location::MainHall,
+                crate::world_doc::SoftProposal {
+                    kind: crate::world_doc::SoftKind::Animal,
+                    name: "kitty".into(),
+                    text: "A grey cat sleeps by the hearth.".into(),
+                    sex: Some(crate::state::Sex::Female),
+                    voice: String::new(),
+                    stake: crate::world_doc::SoftStake::default(),
+                },
+            )
+            .expect("invent");
+        doc.discover(&mut w, &invented.id);
+        assert!(
+            detect_missing_entity("pet the kitty", &w, &scene, &doc, &soft).is_none(),
+            "Present animal must not become 'There is no sleeping here'"
+        );
     }
 
     #[test]
@@ -836,11 +977,24 @@ mod tests {
         world.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
+        let soft = hexbee_store::SoftSave::default();
         assert!(
-            detect_missing_entity("are there any animals in the tavern", &world, &scene, &doc)
-                .is_none()
+            detect_missing_entity(
+                "are there any animals in the tavern",
+                &world,
+                &scene,
+                &doc,
+                &soft
+            )
+            .is_none()
         );
-        let ans = room_presence_answer("are there any animals in the tavern", &world, &scene, &doc);
+        let ans = room_presence_answer(
+            "are there any animals in the tavern",
+            &world,
+            &scene,
+            &doc,
+            &soft,
+        );
         assert_eq!(ans.as_deref(), Some("No animals here."));
     }
 
@@ -852,7 +1006,9 @@ mod tests {
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
         doc.discover(&mut world, &doc.soft_flags[0].id);
-        let ans = room_presence_answer("are there any animals in the tavern", &world, &scene, &doc);
+        let soft = hexbee_store::SoftSave::default();
+        let ans =
+            room_presence_answer("are there any animals in the tavern", &world, &scene, &doc, &soft);
         assert!(ans.as_deref().unwrap().starts_with("Yes —"));
     }
 
@@ -905,6 +1061,36 @@ mod tests {
             !line.contains("beams"),
             "fixtures need look closer, got {line}"
         );
+        assert!(
+            !line.contains("panel"),
+            "panel stays hidden until noticed or opened, got {line}"
+        );
+    }
+
+    #[test]
+    fn look_lists_panel_label_from_seal_state() {
+        let mut world = WorldState::default();
+        world.location = Location::MainHall;
+        world.player.noticed_storage_seal = true;
+        let sealed = look_scene_line_at(&world, observe_depth("look"));
+        assert!(
+            sealed.contains("seal unbroken"),
+            "noticed seal should list sealed panel, got {sealed}"
+        );
+        assert!(
+            !sealed.contains("seal broken"),
+            "sealed list must not say broken, got {sealed}"
+        );
+        world.player.storage_seal_broken = true;
+        let open = look_scene_line_at(&world, observe_depth("look"));
+        assert!(
+            open.contains("seal broken") || open.contains("ajar"),
+            "open seal should list ajar/broken panel, got {open}"
+        );
+        assert!(
+            !open.contains("seal unbroken"),
+            "open list must not still say unbroken, got {open}"
+        );
     }
 
     #[test]
@@ -954,7 +1140,8 @@ mod tests {
         world.player.dewr_scam_cleared = true;
         let scene = SceneCoordinator::new();
         let doc = WorldDoc::bundled();
-        let ans = room_presence_answer("anyone around in this hall", &world, &scene, &doc);
+        let soft = hexbee_store::SoftSave::default();
+        let ans = room_presence_answer("anyone around in this hall", &world, &scene, &doc, &soft);
         assert!(
             ans.as_deref().unwrap_or("").contains("Sally"),
             "got {ans:?}"

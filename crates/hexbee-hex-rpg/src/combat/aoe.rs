@@ -80,6 +80,14 @@ fn apply_gear_hit<R: Rng>(
         wound.flags.retain(|f| f != "foreign_body");
     }
 
+    if severity == WoundSeverity::Catastrophic
+        && !part.vital
+        && (part.carrying || part.mobility || part.grip)
+    {
+        wound.flags.push("amputate".into());
+        crate::combat::InjurySheet::apply_stump_bleed(&mut wound);
+    }
+
     let bleed_started = wound.bleed.is_some();
     let thresh = defender.consciousness_threshold();
     defender.injuries.apply_wound(wound, thresh);
@@ -105,10 +113,17 @@ fn apply_gear_hit<R: Rng>(
         weapon: gear.label.clone().if_empty(&gear.id),
         hit: true,
         margin,
+        roll_d20: None,
+        attack_total: None,
+        defense_tn: None,
+        damage_roll: None,
+        damage_effective: None,
         location: Some(part.label.clone()),
         mechanism: Some(mechanism.as_str().into()),
         severity: Some(severity.as_str().into()),
         bleed_started,
+        bleed_elapsed: None,
+        bleed_lethal_at: None,
         silent: false,
         dual_wield_penalty: false,
     });
@@ -170,10 +185,17 @@ pub fn resolve_gear_combat<R: Rng>(
             weapon: gear.id.clone(),
             hit: false,
             margin: 0,
+            roll_d20: None,
+            attack_total: None,
+            defense_tn: None,
+            damage_roll: None,
+            damage_effective: None,
             location: None,
             mechanism: None,
             severity: None,
             bleed_started: false,
+            bleed_elapsed: None,
+            bleed_lethal_at: None,
             silent: false,
             dual_wield_penalty: false,
         });
@@ -208,10 +230,17 @@ pub fn resolve_gear_combat<R: Rng>(
                         weapon: gear.id.clone(),
                         hit: false,
                         margin,
+                        roll_d20: None,
+                        attack_total: None,
+                        defense_tn: None,
+                        damage_roll: None,
+                        damage_effective: None,
                         location: None,
                         mechanism: None,
                         severity: None,
                         bleed_started: false,
+                        bleed_elapsed: None,
+                        bleed_lethal_at: None,
                         silent: false,
                         dual_wield_penalty: false,
                     });
@@ -238,10 +267,17 @@ pub fn resolve_gear_combat<R: Rng>(
                     weapon: gear.id.clone(),
                     hit: false,
                     margin,
+                    roll_d20: None,
+                    attack_total: None,
+                    defense_tn: None,
+                    damage_roll: None,
+                    damage_effective: None,
                     location: None,
                     mechanism: None,
                     severity: None,
                     bleed_started: false,
+                    bleed_elapsed: None,
+                    bleed_lethal_at: None,
                     silent: false,
                     dual_wield_penalty: false,
                 });
@@ -335,6 +371,9 @@ mod tests {
             armor: vec![ArmorPiece::clothing()],
             injuries: InjurySheet::default(),
             is_player: false,
+            reach_override: None,
+            prefer_mechanism: None,
+            ranged_override: None,
         }
     }
 

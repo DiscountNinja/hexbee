@@ -1,0 +1,31 @@
+# Player character preset. Chargen may overwrite name/stats in the session save.
+id: player1
+name: Dewrik
+player_controllable: true
+voice: high & raspy
+traits: [stealth, ambush, lockpicking, muffle, super-hearing, identifying-touch, small]
+stats:
+  hp: 10
+  max_hp: 10
+  # Goblin assassin — Dex drives knife (finesse) + stealth; ambush → Master blade.
+  str: 8
+  dex: 16
+  con: 12
+  int: 12
+  wis: 14
+  cha: 8
+inventory: [ Myst Knife, Myst Cloak]
+flags: []
+known_facts: [Mystwalker a feared type of assassin]
+relationships: { protagonist }
+temperament: brooding
+description: Dewrik is an elite goblin assassin
+weapon: Myst Knife
+weapon_damage: stab
+weapon_reach: short
+likes: [ infiltration]
+taboos: [ wine ]
+progress:
+  exp_pool: 0
+  exp_per_beat: 0
+  max_grants: 0

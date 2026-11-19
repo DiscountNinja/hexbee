@@ -15,6 +15,8 @@ pub enum CombatPhase {
 
 #[derive(Debug, Clone)]
 pub struct InitiativeState {
+    /// Retained for session/debug; phase already encodes who went first.
+    #[allow(dead_code)]
     pub players_won: bool,
     pub phase: CombatPhase,
     pub round: u32,
@@ -95,6 +97,9 @@ mod tests {
             armor: vec![ArmorPiece::clothing()],
             injuries: InjurySheet::default(),
             is_player: player,
+            reach_override: None,
+            prefer_mechanism: None,
+            ranged_override: None,
         }
     }
 

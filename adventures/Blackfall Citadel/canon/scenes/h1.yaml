@@ -1,0 +1,13 @@
+# Place in The Blackfall Citadel.
+id: H1
+name: Hedge Maze Start
+alias: HM
+description: Courtyard of the citadel. A dark maze of bushes lit only by starlight, grass & mud make up the pathways.
+exits:
+  - H3
+props:
+  - dead leaves
+  - empty wine bottles
+main: Ogre
+occupants: []
+flags: {}

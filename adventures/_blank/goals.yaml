@@ -1,0 +1,9 @@
+# Module goals — complete_when paths are program-evaluated (hex-specific).
+# Tavern examples: runtime.has_amulet, runtime.ending == victory
+goals:
+  - id: begin
+    description: Reach the first scene after the intro
+    complete_when: runtime.started
+  - id: victory
+    description: Finish the adventure on a win
+    complete_when: runtime.ending == victory

@@ -3,7 +3,7 @@ use hexbee_store::Campaign;
 // use tracing::info;
 
 use crate::bridge::{default_world_from_campaign, patches_from_world, sync_world_to_campaign};
-use crate::game::{GameEvent, SceneEnd, TavernGame};
+use crate::game::{GameEvent, TavernGame};
 use crate::organs::GmOrgan;
 
 pub struct TavernHex {
@@ -22,9 +22,13 @@ impl TavernHex {
             &campaign.goals,
             &campaign.state.runtime,
         ));
+        game.set_pack_bookends(&campaign.intro_md, &campaign.outro_md);
+        // Soft scars saved with the campaign come back into play.
+        game.set_soft(campaign.soft.clone());
         game.world.ensure_presence();
         game.world.set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
+        game.reconcile_loaded_end();
         Self {
             game,
             intro_shown: false,
@@ -47,14 +51,26 @@ impl TavernHex {
             &campaign.goals,
             &campaign.state.runtime,
         ));
+        game.set_pack_bookends(&campaign.intro_md, &campaign.outro_md);
+        game.set_soft(campaign.soft.clone());
         game.world.ensure_presence();
         game.world.set_acting_seat_scene("pc", game.world.location);
         game.turn_start_location = game.world.location;
+        game.reconcile_loaded_end();
         self.game = game;
         self.intro_shown = false;
     }
 
+    /// Copy session soft scars into the campaign so `Campaign::save` writes them.
+    fn flush_soft(&mut self, campaign: &mut hexbee_store::Campaign) {
+        if self.game.soft.take_dirty() {
+            campaign.soft = self.game.soft.clone();
+            campaign.dirty = true;
+        }
+    }
+
     fn flush_world(&mut self, campaign: &mut hexbee_store::Campaign) {
+        self.flush_soft(campaign);
         sync_world_to_campaign(campaign, &self.game.world);
         if let Some(yaml) = self.game.take_world_yaml() {
             campaign.world_md = yaml;
@@ -176,12 +192,8 @@ impl HexModule for TavernHex {
                 GameEvent::Ended(end) => {
                     ended = true;
                     lines.push(format!("🏁 Scene complete: {end:?}"));
-                    let ending = match end {
-                        SceneEnd::Victory => "victory",
-                        SceneEnd::Death => "death",
-                        SceneEnd::BadEnding => "bad_ending",
-                    };
-                    ctx.campaign.state.runtime["ending"] = serde_json::Value::String(ending.into());
+                    // world.scene_end is set by the game; flush_world persists it.
+                    let _ = end;
                 }
             }
         }
@@ -233,7 +245,7 @@ impl HexModule for TavernHex {
     fn sticky_header(&self, campaign: &Campaign, include_intro: bool) -> Vec<String> {
         let _ = campaign;
         let mut h = Vec::new();
-        if include_intro {
+        if include_intro && !self.intro_shown {
             h.push(self.game.intro());
             h.push(String::new());
         } else {
@@ -244,9 +256,21 @@ impl HexModule for TavernHex {
         h
     }
 
+    fn intro_prose(&self) -> String {
+        self.game.intro()
+    }
+
+    fn mark_intro_shown(&mut self) {
+        self.intro_shown = true;
+    }
+
     fn status_footer(&self, campaign: &Campaign) -> String {
         let name = current_actor_display_name(campaign, self.game.player_display_name());
         self.game.status_line_for(&name)
+    }
+
+    fn set_beat_hook(&mut self, hook: Option<Box<dyn FnMut(&[String], &str) + Send>>) {
+        self.game.set_beat_hook(hook);
     }
 
     fn scene_fingerprint(&self) -> u64 {
@@ -325,6 +349,14 @@ impl HexModule for TavernHex {
         self.game.is_over()
     }
 
+    fn victory_ended(&self) -> bool {
+        matches!(self.game.ending(), Some(crate::game::SceneEnd::Victory))
+    }
+
+    fn victory_outro_text(&self) -> String {
+        self.game.victory_outro_text()
+    }
+
     fn reset(&mut self, campaign: &Campaign) {
         self.reset_from_campaign(campaign);
     }
@@ -335,6 +367,37 @@ impl HexModule for TavernHex {
 
     fn player_name(&self) -> String {
         self.game.player_display_name().into()
+    }
+
+    fn look_is_blank(&self) -> bool {
+        self.game.look_is_blank()
+    }
+
+    fn set_player_look(&mut self, look: &str) {
+        self.game.set_player_look(look);
+    }
+
+    fn death_recap_lines(
+        &mut self,
+        llm: Option<&dyn hexbee_provider::LlmClient>,
+    ) -> Vec<String> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.game.death_recap_lines(llm))
+            });
+        }
+        let cause = self
+            .game
+            .world
+            .player
+            .injuries
+            .death_switch
+            .as_deref()
+            .unwrap_or("wounds");
+        let condition = self.game.world.player.injuries.summary_line();
+        vec![format!(
+            "💀 You died here ({cause}). {condition} Restart for a new game."
+        )]
     }
 
     fn apply_character_build(&mut self, build_json: &serde_json::Value) -> Result<(), String> {
@@ -354,6 +417,10 @@ impl HexModule for TavernHex {
 
     fn operator_dict(&self) -> Option<String> {
         Some(self.game.lexicon_dump())
+    }
+
+    fn operator_view_card(&self, subject: &str) -> Option<String> {
+        Some(self.game.view_card_dump(subject))
     }
 }
 
@@ -524,5 +591,45 @@ mod tests {
         campaign.state.current_scene = "main_hall".into();
         let hex = TavernHex::new(&campaign);
         assert!(hex.is_resumed_session(&campaign));
+    }
+
+    #[test]
+    fn soft_scars_round_trip_through_the_campaign() {
+        use hexbee_store::{SoftEntity, SoftInterestKind, SoftScene, SoftSceneSource};
+        let (_, mut campaign) = TavernHex::open_bundled();
+        campaign.soft = hexbee_store::SoftSave::default();
+        campaign.soft.upsert_scene(SoftScene {
+            id: "main_hall".into(),
+            source: SoftSceneSource::Canon,
+            interests: vec![],
+        });
+        campaign.dirty = false;
+
+        // Load: saved soft scenes reach the game.
+        let mut hex = TavernHex::new(&campaign);
+        assert!(hex.game.soft.scenes.contains_key("main_hall"));
+
+        // Flush: a new scar in play lands on the campaign and marks it for save.
+        hex.game.soft.upsert_entity(SoftEntity {
+            id: "stool".into(),
+            scene: "main_hall".into(),
+            kind: SoftInterestKind::Object,
+            label: "stool".into(),
+            stats: Default::default(),
+            flags: vec!["broken".into()],
+        });
+        hex.game.soft.mark_dirty();
+        hex.flush_soft(&mut campaign);
+        assert!(campaign.dirty);
+        assert!(campaign.soft.get_entity("main_hall", "stool").is_some());
+
+        // A clean game does not rewrite the campaign.
+        campaign.dirty = false;
+        hex.flush_soft(&mut campaign);
+        assert!(!campaign.dirty);
+
+        // Reload: the scar survives into a fresh game.
+        let again = TavernHex::new(&campaign);
+        assert!(again.game.soft.get_entity("main_hall", "stool").is_some());
     }
 }

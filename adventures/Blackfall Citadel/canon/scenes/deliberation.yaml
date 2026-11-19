@@ -1,0 +1,13 @@
+# Place in The Blackfall Citadel.
+id: Deliberation
+name: Deliberation
+description: A large office space
+exits:
+  - Courtroom
+props:
+  - Rusty chains
+  - Rusty Iron Bars
+  - Candelabra
+main: null
+occupants: []
+flags: {}

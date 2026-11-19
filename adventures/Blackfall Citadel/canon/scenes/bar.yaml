@@ -1,0 +1,13 @@
+# Place in The Blackfall Citadel.
+id: Bar
+name: Bar
+description: A nice bar, but less fancy than the Reception Hall
+exits:
+  - Hall
+props:
+  - Stools
+  - Round Tables
+  - Candelabra
+main: null
+occupants: []
+flags: {}

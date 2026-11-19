@@ -5,13 +5,12 @@ use tracing::info;
 use crate::organs::{
     authored_player_speech, bind_named_subject, build_scene_candidates,
     finalize_npc_line_with_prior, format_narrator_line, format_npc_display, format_player_display,
-    generate_action_narration, generate_ambient_cast, generate_npc_line, generate_player_line,
+    generate_ambient_cast, generate_npc_line, generate_player_line, paint_committed_action,
     generate_scene_narration, generate_scene_transition, heuristic_interpret_plan, interests_at,
-    parse_staged_line, propose_soft_detail, purpose_classify, purpose_heuristic, scene_bind,
-    split_player_line, template_player_line, template_scene_transition, wants_leave_command,
+    parse_staged_line, propose_soft_detail, split_player_line, template_player_line, template_scene_transition, wants_abandon_grounds,
+    wants_leave_command,
     ActionNarrationRequest, ActionPlan, ActionTag, DialogueRequest, PlayerLineParts,
-    PlayerSpeechRequest, PurposeResult, SceneAction, SceneBindResult, SceneKind, SceneRequest,
-    SceneTransitionRequest,
+    PlayerSpeechRequest, PurposeResult, SceneKind, SceneRequest, SceneTransitionRequest,
 };
 use hexbee_core::metrics;
 use hexbee_provider::LlmClient;
@@ -23,10 +22,10 @@ use crate::bind::{
 };
 use crate::cards::{card_for, load_builtin_cards, CharacterCard};
 use crate::checks::{dc_for, resolve_d20_check, CheckKind};
-use crate::clarify::{self, ClarifyNeed, ClarifyPrompt, ClarifyResolution, PendingClarify};
+use crate::clarify::{self, ClarifyResolution, PendingClarify};
 use crate::combat::{
-    apply_redress, cast_combat_from_draft, classify_cast, resolve_alteration, resolve_attack,
-    resolve_conjuration, resolve_healing, resolve_illusion, resolve_ward, tick_hazards,
+    apply_redress, cast_combat_from_draft, classify_cast, resolve_alteration, resolve_conjuration,
+    resolve_healing, resolve_illusion, resolve_ward, tick_hazards,
     tick_school_effects, Combatant, GearCatalog, ProficiencyRank, SpellSchool,
 };
 use crate::lexicon::{Lexicon, LexiconRoute, RouteContext};
@@ -41,6 +40,8 @@ use crate::secrets::{BindBlock, SecretsCatalog, TalkBind};
 use crate::skills::Ability;
 use crate::skills::Skill;
 use crate::state::{Location, NpcId, WorldState};
+use crate::state::SoftWield;
+use crate::turn::{dispatch_for, RouteOutcome, TurnDispatch};
 use crate::weapons::Weapon;
 use crate::world_doc::{
     is_room_survey_line, is_soft_search_line, SoftKind, SoftProposal, WorldDoc,
@@ -48,6 +49,83 @@ use crate::world_doc::{
 use crate::worlds::{apply_check_success, note_authored_check_fail};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+impl crate::turn::PlayAdapter for TavernGame {
+    fn normalize(&self, input: &str) -> String {
+        self.lexicon.normalize(input)
+    }
+
+    fn rule_hits(&self, normalized: &str) -> Option<PurposeResult> {
+        match_rules_normalized(normalized).map(|hit| PurposeResult::from_rule(&hit))
+    }
+
+    fn lexicon_dict_hit(&self, normalized: &str) -> bool {
+        self.lexicon
+            .match_hits(normalized)
+            .iter()
+            .any(|h| h.entry.id == "command.dict")
+    }
+
+    fn lexicon_hit_count(&self, normalized: &str) -> usize {
+        self.lexicon.match_hits(normalized).len()
+    }
+
+    fn lexicon_route(&self, input: &str) -> Option<LexiconRoute> {
+        let ctx = RouteContext {
+            world: &self.world,
+            secrets: &self.secrets,
+        };
+        self.lexicon.route(input, &ctx)
+    }
+
+    fn missing_entity_line(&self, normalized: &str) -> Option<String> {
+        let name = detect_missing_entity(
+            normalized,
+            &self.world,
+            &self.scene,
+            &self.world_doc,
+            &self.soft,
+        )?;
+        is_entity_directed_action(normalized).then(|| missing_entity_line(&name))
+    }
+
+    async fn prepare_scene_bind(&mut self, llm: Option<&dyn LlmClient>) {
+        self.ensure_soft_scene(llm).await;
+    }
+
+    fn scene_candidates(&self) -> Vec<crate::organs::SceneCandidate> {
+        build_scene_candidates(&self.world, &self.scene_interests())
+    }
+
+    fn scene_interests(&self) -> Vec<hexbee_store::SoftInterest> {
+        interests_at(&self.world, &self.soft)
+    }
+
+    fn present_summary(&self) -> String {
+        self.present_roster_lines().join("; ")
+    }
+
+    fn memory_line(&self) -> String {
+        TavernGame::memory_line(self)
+    }
+
+    fn location_label(&self) -> String {
+        self.world.location.display_name().to_string()
+    }
+}
+
+fn line_mentions_creature(lower: &str) -> bool {
+    [
+        "kitty", "kitten", "cat", "cats", "dog", "dogs", "animal", "animals", "pet", "pets", "rat",
+    ]
+    .iter()
+    .any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w))
+}
+
+fn wants_creature_care(lower: &str) -> bool {
+    let care = ["pet ", "stroke ", "pat ", "cuddle", "scratch ", "nuzzle", "pick up"];
+    care.iter().any(|c| lower.contains(c)) && line_mentions_creature(lower)
+}
 
 fn quest_label(name: &str) -> bool {
     matches!(
@@ -86,13 +164,6 @@ fn line_invites_soft_detail(input: &str) -> bool {
         || lower.contains("there any")
 }
 
-enum RouteOutcome {
-    Clarify(ClarifyPrompt),
-    FlavorTalk(Vec<String>),
-    Purpose(PurposeResult),
-    Store(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneEnd {
     Victory,
@@ -129,6 +200,10 @@ pub struct TavernGame {
     pub soft: hexbee_store::SoftSave,
     /// Next open module goal. The narrator may steer toward it and must not complete it.
     goal_nudge: String,
+    /// Pack `intro.md` briefing (New game). Empty → built-in fallback.
+    pack_intro: String,
+    /// Pack `outro.md` victory prose. Empty → built-in fallback.
+    pack_outro: String,
     /// The turn already described an arrival, so the shell must not paint it again.
     arrival_narrated: bool,
     /// Canon gear / spell catalog (YAML + builtins).
@@ -141,6 +216,8 @@ pub struct TavernGame {
     pub(crate) progress_pools: HashMap<String, ProgressPool>,
     /// Hot-seat actor whose room is [`WorldState::location`].
     pub acting_seat: String,
+    /// Optional live feed sink: (new lines, status footer) after each combat beat.
+    beat_hook: Option<Box<dyn FnMut(&[String], &str) + Send>>,
 }
 
 impl TavernGame {
@@ -163,17 +240,35 @@ impl TavernGame {
             world_doc: WorldDoc::bundled(),
             soft: hexbee_store::SoftSave::default(),
             goal_nudge: "Find the amulet".into(),
+            pack_intro: String::new(),
+            pack_outro: String::new(),
             arrival_narrated: false,
             gear: GearCatalog::load_dir(&crate::module::bundled_campaign_dir().join("gear")),
             career,
             characters_dir,
             progress_pools: default_tavern_progress_pools(),
             acting_seat: "pc".into(),
+            beat_hook: None,
         };
         game.sync_player_from_career();
         game.world.ensure_presence();
         game.world.set_acting_seat_scene("pc", game.world.location);
         game
+    }
+
+    /// CLI / shell: flush combat beats live (Director + Narrator) with status.
+    pub fn set_beat_hook(&mut self, hook: Option<Box<dyn FnMut(&[String], &str) + Send>>) {
+        self.beat_hook = hook;
+    }
+
+    fn emit_beat(&mut self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let status = self.status_line();
+        if let Some(hook) = self.beat_hook.as_mut() {
+            hook(lines, &status);
+        }
     }
 
     /// Bind the hot-seat actor for presence / travel this turn.
@@ -212,6 +307,8 @@ impl TavernGame {
     pub fn sync_player_from_career(&mut self) {
         let c = &self.career;
         self.world.player.name = c.name.clone();
+        self.world.player.sex = c.sex;
+        self.world.player.look = c.look.clone();
         self.world.player.build = c.build.clone();
         self.world.player.skill_ranks = c.skill_ranks.clone();
         self.world.player.gold = c.gold;
@@ -227,6 +324,8 @@ impl TavernGame {
     pub fn sync_career_from_player(&mut self) {
         let p = &self.world.player;
         self.career.name = p.name.clone();
+        self.career.sex = p.sex;
+        self.career.look = p.look.clone();
         self.career.build = p.build.clone();
         self.career.skill_ranks = p.skill_ranks.clone();
         self.career.gold = p.gold;
@@ -355,21 +454,27 @@ impl TavernGame {
         } else {
             format!("{} warms to you (+2)", entity.label)
         };
+        // Short paint cue — avoid feeding the raw command as an echo needle ("cuddle"/"pick up").
+        let paint_cue = format!("pet {}", entity.label);
         Some(
             self.say(
                 llm,
                 &format!(
-                    "Player pets {}. Show the creature's warm reaction (lean, purr, nuzzle). Disposition is now {score}. Paint only this beat; no quoted NPC speech; do not list who else is in the room.",
+                    "Player pets {}. Soft world detail — enrich this beat with fresh sensory color \
+(fur, purr, warmth, how the creature moves). Disposition is now {score}. \
+Vary the wording each time; do not reuse a stock lean-into-hand line. \
+Paint only this beat; no quoted NPC speech; do not invent loot or quest items.",
                     entity.label
                 ),
                 vec![
+                    "soft_pet=true".into(),
                     format!("soft_entity={}", entity.id),
                     format!("disposition={score}"),
                     format!("outcome_detail={detail}"),
                     format!("follow_pc={followed}"),
                     "success=true".into(),
                 ],
-                Some(input),
+                Some(paint_cue.as_str()),
                 if followed {
                     format!(
                         "You pet {}. It leans into your hand — and pads after you, wanting more.",
@@ -394,14 +499,6 @@ impl TavernGame {
         if !damaging {
             return;
         }
-        if !(lower.contains("stool")
-            || lower.contains("chair")
-            || lower.contains("table")
-            || lower.contains("mug")
-            || lower.contains("bar"))
-        {
-            return;
-        }
         let _ = self.scar_broken_interest(input, llm).await;
     }
 
@@ -413,11 +510,7 @@ impl TavernGame {
         self.ensure_soft_scene(llm).await;
         let sid = crate::soft_play::scene_id(self.world.location).to_string();
         let scene = self.soft.scenes.get(&sid)?.clone();
-        let lower = input.to_lowercase();
-        let subject = ["stool", "chair", "table", "mug", "bar"]
-            .iter()
-            .find(|w| lower.contains(**w))?;
-        let interest = crate::soft_play::find_interest(&scene, subject)?.clone();
+        let interest = crate::soft_play::find_object_in_line(&scene, input)?.clone();
         let entity = crate::soft_play::touch_entity(
             &mut self.soft,
             &sid,
@@ -434,6 +527,203 @@ impl TavernGame {
             self.soft.mark_dirty();
         }
         Some(entity)
+    }
+
+    /// Drop room soft weapon when leaving (prop stays; clear wielded flag).
+    fn drop_soft_wield(&mut self) {
+        let Some(wield) = self.world.player.soft_wield.take() else {
+            return;
+        };
+        if let Some(entity) = self.soft.get_entity(&wield.scene, &wield.interest_id).cloned() {
+            let mut entity = entity;
+            entity.flags.retain(|f| f != "wielded");
+            self.soft.upsert_entity(entity);
+            self.soft.mark_dirty();
+        }
+    }
+
+    fn soft_wield_in_current_scene(&self) -> Option<&SoftWield> {
+        let w = self.world.player.soft_wield.as_ref()?;
+        let sid = crate::soft_play::scene_id(self.world.location);
+        if w.scene == sid {
+            Some(w)
+        } else {
+            None
+        }
+    }
+
+    /// Grab / pick up / wield a soft object as a room-only weapon.
+    async fn soft_wield_beat(
+        &mut self,
+        input: &str,
+        llm: Option<&dyn LlmClient>,
+    ) -> Option<Vec<GameEvent>> {
+        let lower = input.to_lowercase();
+        if !crate::soft_play::wants_wield_soft(&lower)
+            && !crate::soft_play::wants_attack_with_soft(&lower)
+        {
+            return None;
+        }
+        self.ensure_soft_scene(llm).await;
+        let sid = crate::soft_play::scene_id(self.world.location).to_string();
+        let scene = self.soft.scenes.get(&sid)?.clone();
+        let interest = crate::soft_play::find_object_in_line(&scene, input)?.clone();
+        if !crate::soft_play::can_wield(&self.soft, &sid, &interest) {
+            return Some(
+                self.say(
+                    llm,
+                    &format!(
+                        "Player tries to grab broken {}. It will not serve as a weapon.",
+                        interest.label
+                    ),
+                    vec![
+                        format!("soft_entity={}", interest.id),
+                        "wield_denied=true".into(),
+                        "broken=true".into(),
+                    ],
+                    Some(input),
+                    format!("The {} is ruined — useless as a weapon.", interest.label),
+                )
+                .await,
+            );
+        }
+        // Drop previous soft wield in this or another room.
+        self.drop_soft_wield();
+        let weapon = crate::soft_play::classify_improvised(&interest.label, &interest.id);
+        let uses = crate::soft_play::ensure_improvised_uses(&mut self.soft, &sid, &interest, weapon);
+        if uses == 0 {
+            return Some(
+                self.say(
+                    llm,
+                    &format!("Player grabs spent {}. No uses left.", interest.label),
+                    vec![
+                        format!("soft_entity={}", interest.id),
+                        "wield_denied=true".into(),
+                    ],
+                    Some(input),
+                    format!("The {} won't hold up as a weapon.", interest.label),
+                )
+                .await,
+            );
+        }
+        crate::soft_play::touch_entity(
+            &mut self.soft,
+            &sid,
+            &interest,
+            &["noticed", "wielded"],
+            &[],
+        );
+        self.world.player.soft_wield = Some(SoftWield {
+            scene: sid.clone(),
+            interest_id: interest.id.clone(),
+            label: interest.label.clone(),
+            weapon,
+        });
+        let kind = weapon.improvised_kind_tag();
+        let label = interest.label.clone();
+        Some(
+            self.say(
+                llm,
+                &format!(
+                    "Player grabs {label} as an improvised {kind} weapon in this room only. \
+No inventory. Paint the grab; no quoted speech."
+                ),
+                vec![
+                    format!("soft_entity={}", interest.id),
+                    format!("improvised={label}"),
+                    format!("improvised_weapon={kind}"),
+                    format!("improvised_uses={uses}"),
+                    "success=true".into(),
+                ],
+                Some(input),
+                format!(
+                    "You snatch up the {label} — handy for a fight, but it stays in this room."
+                ),
+            )
+            .await,
+        )
+    }
+
+    /// Soft props stay in the room — never grant inventory.
+    async fn deny_take_soft_object(
+        &mut self,
+        input: &str,
+        llm: Option<&dyn LlmClient>,
+    ) -> Option<Vec<GameEvent>> {
+        let lower = input.to_lowercase();
+        if !crate::soft_play::wants_take_soft_object(&lower) {
+            return None;
+        }
+        self.ensure_soft_scene(llm).await;
+        let sid = crate::soft_play::scene_id(self.world.location).to_string();
+        let scene = self.soft.scenes.get(&sid)?;
+        let interest = crate::soft_play::find_object_in_line(scene, input)?;
+        let label = interest.label.clone();
+        let id = interest.id.clone();
+        Some(
+            self.say(
+                llm,
+                &format!(
+                    "Player tries to take or pocket ({label}). It stays in this room. \
+No inventory grant. Paint refusal with sensory detail; no quoted speech."
+                ),
+                vec![
+                    format!("soft_entity={id}"),
+                    "take_denied=true".into(),
+                    "success=false".into(),
+                ],
+                Some(input),
+                format!("The {label} stays put — you leave it where it is."),
+            )
+            .await,
+        )
+    }
+
+    /// Open / read / examine a painted soft object — flavor + flags, still no loot.
+    async fn soft_object_use_beat(
+        &mut self,
+        input: &str,
+        llm: Option<&dyn LlmClient>,
+    ) -> Option<Vec<GameEvent>> {
+        let lower = input.to_lowercase();
+        let opening = lower.contains("open ")
+            || lower.contains("read ")
+            || lower.contains("look at")
+            || lower.contains("examine ")
+            || lower.contains("inspect ");
+        if !opening {
+            return None;
+        }
+        self.ensure_soft_scene(llm).await;
+        let sid = crate::soft_play::scene_id(self.world.location).to_string();
+        let scene = self.soft.scenes.get(&sid)?.clone();
+        let interest = crate::soft_play::find_object_in_line(&scene, input)?.clone();
+        let mut flags = vec!["noticed"];
+        if lower.contains("open") {
+            flags.push("opened");
+        }
+        if lower.contains("read") {
+            flags.push("read");
+        }
+        let entity = crate::soft_play::touch_entity(&mut self.soft, &sid, &interest, &flags, &[]);
+        Some(
+            self.say(
+                llm,
+                &format!(
+                    "Player examines {}. Stay in this room; invent short sensory flavor only. \
+No loot, no inventory, no quoted speech.",
+                    entity.label
+                ),
+                vec![
+                    format!("soft_entity={}", entity.id),
+                    "soft_examine=true".into(),
+                    "success=true".into(),
+                ],
+                Some(input),
+                format!("You look over the {} more closely.", entity.label),
+            )
+            .await,
+        )
     }
 
     /// Break or smash a soft object — lasting scar in the save.
@@ -477,6 +767,24 @@ impl TavernGame {
         let text = text.into();
         if !text.trim().is_empty() {
             self.goal_nudge = text;
+        }
+    }
+
+    /// Authored New-game briefing and victory outro from the pack.
+    pub fn set_pack_bookends(&mut self, intro: impl Into<String>, outro: impl Into<String>) {
+        self.pack_intro = intro.into();
+        self.pack_outro = outro.into();
+    }
+
+    /// Victory outro text for CLI pagination (pack file or fallback).
+    pub fn victory_outro_text(&self) -> String {
+        let t = self.pack_outro.trim();
+        if t.is_empty() {
+            "🌅 You leave the tavern grounds. A maiden on a horse greets you beneath open sky.\n\
+🏆 Victory! The scene ends here."
+                .into()
+        } else {
+            t.to_string()
         }
     }
 
@@ -610,7 +918,7 @@ Actions and atmosphere only — no quoted speech."
     }
 
     pub fn scene_paint_fingerprint(&self) -> u64 {
-        self.scene.paint_fingerprint(&self.world)
+        self.scene.paint_fingerprint(&self.world, &self.soft)
     }
 
     fn memory_line(&self) -> String {
@@ -716,11 +1024,147 @@ Actions and atmosphere only — no quoted speech."
         self.ended
     }
 
+    /// Commit a scene ending to memory and persisted world.
+    pub fn set_scene_end(&mut self, end: SceneEnd) {
+        self.ended = Some(end);
+        self.world.scene_end = Some(match end {
+            SceneEnd::Victory => "victory".into(),
+            SceneEnd::Death => "death".into(),
+            SceneEnd::BadEnding => "bad_ending".into(),
+        });
+    }
+
+    /// True when the PC cannot keep playing (dead, or ended defeat).
+    pub fn player_is_out(&self) -> bool {
+        player_is_out(&self.world)
+    }
+
+    /// After load: restore `ended` from world, fix Healthy zombies from legacy vitality.
+    pub fn reconcile_loaded_end(&mut self) {
+        if let Some(end) = scene_end_from_world(&self.world) {
+            self.ended = Some(end);
+        }
+        // Legacy: vitality zero with empty/healthy sheet → mark Dead.
+        if self.world.player.hp <= 0 && !self.world.player.injuries.is_dead() {
+            if !self.world.player.injuries.unconscious {
+                self.world
+                    .player
+                    .injuries
+                    .set_death_switch("wounds");
+            } else if self.world.player.injuries.death_switch.is_none() {
+                // Unconscious with no death switch — treat as bad ending faint if ended missing.
+                if self.ended.is_none() {
+                    self.set_scene_end(SceneEnd::BadEnding);
+                }
+            }
+        }
+        if self.world.player.injuries.is_dead() && self.ended.is_none() {
+            self.set_scene_end(SceneEnd::Death);
+        }
+        if matches!(self.ended, Some(SceneEnd::Death | SceneEnd::BadEnding))
+            && self.world.scene_end.is_none()
+        {
+            if let Some(e) = self.ended {
+                self.set_scene_end(e);
+            }
+        }
+        // Keep career injuries in sync so status stays Dead after load.
+        self.sync_career_from_player();
+    }
+
+    /// Static (and optional Narrator) death/defeat recap — no HP wording.
+    pub async fn death_recap_lines(&mut self, llm: Option<&dyn LlmClient>) -> Vec<String> {
+        let cause = self
+            .world
+            .player
+            .injuries
+            .death_switch
+            .clone()
+            .or_else(|| {
+                self.world
+                    .player
+                    .injuries
+                    .injuries
+                    .iter()
+                    .find(|w| w.bleed.is_some())
+                    .map(|w| format!("bleed:{}", w.location))
+            })
+            .unwrap_or_else(|| match self.ended {
+                Some(SceneEnd::BadEnding) => "defeat".into(),
+                Some(SceneEnd::Victory) => "victory".into(),
+                _ => "wounds".into(),
+            });
+        let condition = self.world.player.injuries.summary_line();
+        let end_label = match self.ended {
+            Some(SceneEnd::Death) => "death",
+            Some(SceneEnd::BadEnding) => "bad_ending",
+            Some(SceneEnd::Victory) => "victory",
+            None => "over",
+        };
+        let fallback = match self.ended {
+            Some(SceneEnd::Victory) => {
+                "You already left in triumph. Restart for a new game.".to_string()
+            }
+            Some(SceneEnd::BadEnding) => format!(
+                "💀 Last time ended badly ({cause}). {condition} Restart for a new game."
+            ),
+            _ => format!(
+                "💀 You died here ({cause}). {condition} Restart for a new game."
+            ),
+        };
+        let events = self
+            .say(
+                llm,
+                "The traveler is already finished — dead or defeated last session. \
+Describe how they fell or how it ended, second person, brief. No hit points. Honor locked cause and condition. Prompt them that only a restart continues.",
+                vec![
+                    format!("scene_end={end_label}"),
+                    format!("cause={cause}"),
+                    format!("condition={condition}"),
+                    "restart_required=true".into(),
+                    "no_hp=true".into(),
+                ],
+                None,
+                fallback,
+            )
+            .await;
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn player_look(&self) -> &str {
+        self.world.player.look.trim()
+    }
+
+    pub fn look_is_blank(&self) -> bool {
+        let t = self.world.player.look.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("an ordinary traveler")
+    }
+
+    pub fn set_player_look(&mut self, look: &str) {
+        let trimmed = look.trim();
+        if !trimmed.is_empty() {
+            self.world.player.look = trimmed.to_string();
+            self.sync_career_from_player();
+            let _ = self.save_career();
+        }
+    }
+
     pub fn intro(&self) -> String {
-        "🌙 Muddy street. Lantern light spills from a crooked tavern door.\n\
+        let t = self.pack_intro.trim();
+        if t.is_empty() {
+            "🌙 Muddy street. Lantern light spills from a crooked tavern door.\n\
 A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
 ✨ You've heard a rumor: somewhere here is an amulet worth finding."
-            .to_string()
+                .into()
+        } else {
+            t.to_string()
+        }
     }
 
     /// Display name for the traveler (POV / status).
@@ -795,7 +1239,14 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             entries
                 .into_iter()
                 .map(|e| {
-                    CharacterCard::ambient(e.id, e.name, e.temperament, e.description, e.voice)
+                    CharacterCard::ambient(
+                        e.id,
+                        e.name,
+                        e.sex,
+                        e.temperament,
+                        e.description,
+                        e.voice,
+                    )
                 })
                 .collect()
         };
@@ -822,6 +1273,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
                 name: card.name.clone(),
                 text: card.description.clone(),
                 voice: card.voice.clone(),
+                sex: Some(card.sex),
                 stake: crate::world_doc::SoftStake::default(),
             };
             if self.world_doc.accept_proposal(loc, proposal).is_ok() {
@@ -840,6 +1292,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
                 CharacterCard::ambient(
                     flag.id.clone(),
                     flag.name.clone().unwrap_or_else(|| flag.short_label()),
+                    flag.sex.unwrap_or(crate::state::Sex::Male),
                     flag.voice.clone().unwrap_or_else(|| "ordinary".into()),
                     flag.text.clone(),
                     flag.voice.clone().unwrap_or_else(|| "plain".into()),
@@ -881,6 +1334,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             let card = CharacterCard::ambient(
                 flag.id.clone(),
                 flag.name.clone().unwrap_or_else(|| flag.short_label()),
+                flag.sex.unwrap_or(crate::state::Sex::Male),
                 flag.voice.clone().unwrap_or_else(|| "ordinary".into()),
                 flag.text.clone(),
                 flag.voice.clone().unwrap_or_else(|| "plain".into()),
@@ -952,6 +1406,20 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             lines.push(line);
             any = true;
         }
+        for interest in crate::soft_play::creature_interests_at(&self.soft, self.world.location) {
+            let already = lines.iter().any(|l| {
+                l.to_lowercase()
+                    .contains(&interest.id.to_lowercase())
+                    || l.to_lowercase()
+                        .contains(&interest.label.to_lowercase())
+            });
+            if already {
+                continue;
+            }
+            let icon = crate::organs::npc_display_icon(&interest.label);
+            lines.push(format!("· {icon} {}", interest.label));
+            any = true;
+        }
         let props = obvious_interactables(&self.world);
         if !props.is_empty() {
             lines.push("Here:".to_string());
@@ -981,12 +1449,16 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             player_line: player_line.map(str::to_string),
             memory: self.memory_line(),
             player_name: self.player_display_name().into(),
+            setting: self.world_doc.setting_summary(),
+            player_card: self.pc_flavor_card(),
         };
-        let line = if let Some(llm) = llm {
-            generate_scene_narration(llm, &req).await.line
+        let (line, noticed) = if let Some(llm) = llm {
+            let paint = generate_scene_narration(llm, &req).await;
+            (paint.line, paint.noticed)
         } else {
-            self.scene.look_prose(&self.world)
+            (self.scene.look_prose(&self.world), Vec::new())
         };
+        self.commit_paint_noticed(&noticed);
         format_narrator_line(&line)
     }
 
@@ -998,7 +1470,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
 
     /// Arrival description for the current location (resume / load).
     pub async fn describe_scene_arrival(
-        &self,
+        &mut self,
         llm: Option<&dyn LlmClient>,
         player_line: Option<&str>,
     ) -> Vec<String> {
@@ -1006,10 +1478,19 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
     }
 
     async fn scene_arrival_line(
-        &self,
+        &mut self,
         llm: Option<&dyn LlmClient>,
         player_line: Option<&str>,
     ) -> String {
+        let sid = crate::soft_play::scene_id(self.world.location).to_string();
+        let key = crate::scene::arrival_cache_key(&self.world, &self.scene, &self.soft);
+        if let Some(hit) = self.soft.arrival_paint(&sid) {
+            if hit.key == key && !hit.line.trim().is_empty() {
+                let cached = hit.line.clone();
+                return format_narrator_line(&cached);
+            }
+        }
+
         let to_name = self.world.location.display_name().to_string();
         let mut facts = self.look_facts();
         let exits = crate::bind::ways_out(&self.world);
@@ -1017,26 +1498,35 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             facts.push(format!("Ways out: {}", exits.join(", ")));
         }
         facts.push("Arrived. Describe this room. Do not move them again.".into());
+        // No turn memory — prior room paints here make the model re-describe the last place.
         let arrival_req = SceneRequest {
             location: to_name,
             known_goal: self.narration_goal(),
             visible_cards: self.visible_description_tags(),
             visible_facts: facts,
             player_line: player_line.map(str::to_string),
-            memory: self.memory_line(),
+            memory: String::new(),
             player_name: self.player_display_name().into(),
+            setting: self.world_doc.setting_summary(),
+            player_card: self.pc_flavor_card(),
         };
-        let arrival = if let Some(llm) = llm {
-            generate_scene_narration(llm, &arrival_req).await.line
+        let (arrival, noticed) = if let Some(llm) = llm {
+            let paint = generate_scene_narration(llm, &arrival_req).await;
+            (paint.line, paint.noticed)
         } else {
-            self.scene.look_prose(&self.world)
+            (self.scene.look_prose(&self.world), Vec::new())
         };
-        format_narrator_line(&arrival)
+        self.commit_paint_noticed(&noticed);
+        let line = format_narrator_line(&arrival);
+        // Recompute after noticed merge — soft interests may have changed the key.
+        let key = crate::scene::arrival_cache_key(&self.world, &self.scene, &self.soft);
+        self.soft.put_arrival_paint(sid, key, line.clone());
+        line
     }
 
     /// Transition sentence + arrival description when the scene fingerprint moves.
     pub async fn describe_scene_change(
-        &self,
+        &mut self,
         llm: Option<&dyn LlmClient>,
         player_line: Option<&str>,
         from_location: Location,
@@ -1045,13 +1535,16 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
         let from_name = from_location.display_name().to_string();
         let to_name = to.display_name().to_string();
 
+        // Crossing only — prior room memory belongs to the last beat, not this doorway.
         let transition_req = SceneTransitionRequest {
             from_place: from_name,
             to_place: to_name.clone(),
             known_goal: self.narration_goal(),
             player_line: player_line.map(str::to_string),
-            memory: self.memory_line(),
+            memory: String::new(),
             player_name: self.player_display_name().into(),
+            setting: self.world_doc.setting_summary(),
+            player_card: self.pc_flavor_card(),
         };
         let transition = if let Some(llm) = llm {
             generate_scene_transition(llm, &transition_req).await.line
@@ -1187,10 +1680,18 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
             });
         }
         let flags = match focus {
-            TalkFocus::Quest(NpcId::Dewr) => vec![
-                format!("dewr_scam_cleared={}", self.world.player.dewr_scam_cleared),
-                format!("dewr_backed_down={}", self.world.player.dewr_backed_down),
-            ],
+            TalkFocus::Quest(NpcId::Dewr) => {
+                let mut f = vec![
+                    format!("dewr_scam_cleared={}", self.world.player.dewr_scam_cleared),
+                    format!("dewr_backed_down={}", self.world.player.dewr_backed_down),
+                ];
+                if check_success == Some(true) {
+                    f.push(
+                        "Dewr is a coward — he panics and scurries away from the doorway".into(),
+                    );
+                }
+                f
+            }
             TalkFocus::Quest(NpcId::Sally) => vec![
                 format!("sally_charmed={}", self.world.player.sally_charmed),
                 format!("tip_discount={}", self.world.player.sally_tip_discount),
@@ -1217,19 +1718,172 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
         parts.join("; ")
     }
 
-    /// Short PC tag for Narrator (name + vitality — not a full sheet dump).
+    /// Short PC presence tag for cast lists (name + condition gist).
     fn pc_narration_tag(&self) -> String {
         format!(
-            "{} — player character here (vitality {})",
+            "{} — traveler ({})",
             self.player_display_name(),
-            self.world.player.hp
+            self.pc_condition_short()
         )
+    }
+
+    /// Compact injury/bleed status for prompts and the status bar (not HP).
+    fn pc_condition_short(&self) -> String {
+        let raw = self.world.player.injuries.summary_line();
+        let t = raw.trim();
+        let stripped = t
+            .strip_prefix("You're ")
+            .or_else(|| t.strip_prefix("You are "))
+            .unwrap_or(t);
+        stripped.trim_end_matches('.').to_string()
+    }
+
+    /// Flavor card for dialog / narration (~180 chars). No sheet dump, no HP.
+    pub fn pc_flavor_card(&self) -> String {
+        let p = &self.world.player;
+        let mut parts = vec![self.player_display_name().to_string()];
+        parts.push(format!("sex={}", p.sex.as_str()));
+        let look = p.look.trim();
+        if !look.is_empty() {
+            parts.push(look.to_string());
+        }
+        let mut gear = p.weapon.display_name().to_string();
+        if let Some(off) = &p.off_hand {
+            gear = format!("{gear} / {}", off.display_name());
+        }
+        parts.push(format!("armed with {gear}"));
+        if let Some(preset) = p
+            .build
+            .preset
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(preset.to_string());
+        }
+        parts.push(self.pc_condition_short());
+        let joined = parts.join(" — ");
+        if joined.chars().count() > 180 {
+            joined.chars().take(179).collect::<String>() + "…"
+        } else {
+            joined
+        }
+    }
+
+    /// Operator `view card <subject>` dump — PC or NPC/creature card fields.
+    pub fn view_card_dump(&self, subject: &str) -> String {
+        let key = subject.trim();
+        if key.is_empty() {
+            return "Usage: view card <subject>  (player | npc name/id)".into();
+        }
+        let lower = key.to_lowercase();
+        let pc_name = self.player_display_name().to_lowercase();
+        if matches!(lower.as_str(), "player" | "pc" | "me" | "you") || lower == pc_name {
+            return self.pc_debug_dump();
+        }
+        if let Some(card) = self.find_card_for_view(key) {
+            return card.debug_dump();
+        }
+        format!("No card for \"{key}\".")
+    }
+
+    fn pc_debug_dump(&self) -> String {
+        let p = &self.world.player;
+        let mut gear = p.weapon.display_name().to_string();
+        if let Some(off) = &p.off_hand {
+            gear = format!("{gear} / {}", off.display_name());
+        }
+        let mut lines = vec![
+            format!("name: {}", self.player_display_name()),
+            format!("sex: {}", p.sex.as_str()),
+            format!("look: {}", p.look),
+            format!("weapon: {gear}"),
+            format!("condition: {}", self.pc_condition_short()),
+        ];
+        if let Some(preset) = p
+            .build
+            .preset
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("preset: {preset}"));
+        }
+        lines.join("\n")
+    }
+
+    fn find_card_for_view(&self, subject: &str) -> Option<&CharacterCard> {
+        let lower = subject.trim().to_lowercase();
+        let match_card = |c: &CharacterCard| {
+            c.id.eq_ignore_ascii_case(&lower)
+                || c.name.to_lowercase() == lower
+                || c.name.eq_ignore_ascii_case(subject.trim())
+        };
+        // Present ambient first, then builtins, then any ambient.
+        if let Some(a) = self
+            .scene
+            .ambient_here(self.world.location)
+            .into_iter()
+            .find(|a| match_card(&a.card))
+        {
+            return Some(&a.card);
+        }
+        if let Some(card) = self.cards.iter().find(|c| match_card(c)) {
+            return Some(card);
+        }
+        self.scene
+            .ambient
+            .iter()
+            .find(|a| match_card(&a.card))
+            .map(|a| &a.card)
+    }
+
+    /// Commit Narrator `noticed` fixtures into the soft scene save.
+    fn commit_paint_noticed(&mut self, noticed: &[crate::soft_play::PaintedNotice]) {
+        if noticed.is_empty() {
+            return;
+        }
+        let added =
+            crate::soft_play::merge_painted_notices(&mut self.soft, self.world.location, noticed);
+        if added > 0 {
+            info!(
+                location = ?self.world.location,
+                added,
+                "soft fixtures from paint"
+            );
+        }
+    }
+
+    /// Narrator paints a close look at one subject. Program owns locked facts; no outcome banner.
+    pub(crate) async fn examine_paint(
+        &mut self,
+        llm: Option<&dyn LlmClient>,
+        subject_label: &str,
+        locked_facts: Vec<String>,
+        player_line: Option<&str>,
+        fallback: String,
+        involved_cards: &[String],
+    ) -> Vec<GameEvent> {
+        let cue = format!(
+            "Player examines {subject_label} closely. Paint only that subject: sensory detail. \
+Stay in this room; no room tour; no quest coaching; do not invent loot, gold, password, or amulet. \
+No quoted NPC speech."
+        );
+        self.say_with_involved(
+            llm,
+            &cue,
+            locked_facts,
+            player_line,
+            fallback,
+            involved_cards,
+        )
+        .await
     }
 
     /// AI describes a rules-resolved beat. Outcomes are locked; model only paints.
     /// When locked outcomes encode success/failure, prepends an explicit outcome line.
     pub(crate) async fn say(
-        &self,
+        &mut self,
         llm: Option<&dyn LlmClient>,
         action_card: &str,
         locked_outcome: Vec<String>,
@@ -1242,7 +1896,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
 
     /// Like [`say`], with extra involved cards (foe, subject NPC) first in the cast list.
     pub(crate) async fn say_with_involved(
-        &self,
+        &mut self,
         llm: Option<&dyn LlmClient>,
         action_card: &str,
         locked_outcome: Vec<String>,
@@ -1251,7 +1905,7 @@ A goblin blocks the way, knife at his belt, eyes on your coin purse.\n\
         involved_cards: &[String],
     ) -> Vec<GameEvent> {
         let scene_bits: Vec<String> = self.look_facts().into_iter().take(6).collect();
-        let line = if let Some(llm) = llm {
+        let (line, noticed) = if let Some(llm) = llm {
             let mut visible_cards = Vec::new();
             visible_cards.push(self.pc_narration_tag());
             for c in involved_cards {
@@ -1289,11 +1943,30 @@ Spotlight (already in the room — place it in this picture in your own words; d
                 fallback: fallback.clone(),
                 memory: self.memory_line(),
                 player_name: self.player_display_name().into(),
+                setting: self.world_doc.setting_summary(),
+                player_card: self.pc_flavor_card(),
             };
-            generate_action_narration(llm, &req).await.line
+            paint_committed_action(Some(llm), &req).await
         } else {
-            fallback.clone()
+            paint_committed_action(
+                None,
+                &ActionNarrationRequest {
+                    action_card: action_card.into(),
+                    locked_outcome: locked_outcome.clone(),
+                    location: self.world.location.display_name().into(),
+                    visible_cards: vec![],
+                    visible_facts: scene_bits,
+                    player_line: player_line.map(str::to_string),
+                    fallback: fallback.clone(),
+                    memory: String::new(),
+                    player_name: self.player_display_name().into(),
+                    setting: self.world_doc.setting_summary(),
+                    player_card: String::new(),
+                },
+            )
+            .await
         };
+        self.commit_paint_noticed(&noticed);
 
         let mut events = Vec::new();
         if let Some((success, detail)) = infer_action_outcome(&locked_outcome, &fallback) {
@@ -1301,7 +1974,8 @@ Spotlight (already in the room — place it in this picture in your own words; d
                 success, &detail,
             )));
         }
-        events.push(GameEvent::Narration(format_narrator_line(&line)));
+        // `line` is already narrator-prefixed by paint_committed_action.
+        events.push(GameEvent::Narration(line));
         events
     }
 
@@ -1318,10 +1992,9 @@ Spotlight (already in the room — place it in this picture in your own words; d
             name
         };
         format!(
-            "🎭 {}  |  ❤️ HP {}/{}  |  🪙 {} gold  |  🗡️ {}{}",
+            "🎭 {}  |  🩹 {}  |  🪙 {} gold  |  🗡️ {}{}",
             name,
-            self.world.player.hp,
-            self.world.player.max_hp,
+            self.pc_condition_short(),
             self.world.player.gold,
             self.world.player.weapon.display_name(),
             if self.world.player.has_amulet {
@@ -1362,9 +2035,36 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         self.arrival_narrated = false;
 
         let normalized = self.lexicon.normalize(input);
-        if let Some(name) =
-            detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc)
+        // Soft props never leave the room — intercept before Talk/Act misbind.
+        if crate::soft_play::wants_take_soft_object(&normalized) {
+            if let Some(events) = self.deny_take_soft_object(input, llm).await {
+                return events;
+            }
+        }
+        // Grab / pick up soft object as room weapon (before talk misbind).
+        if crate::soft_play::wants_wield_soft(&normalized)
+            && !crate::soft_play::wants_attack_with_soft(&normalized)
         {
+            if let Some(events) = self.soft_wield_beat(input, llm).await {
+                return events;
+            }
+        }
+        // Seed soft creatures before missing-entity / pet gates so Present matches interact.
+        if line_mentions_creature(&normalized) {
+            self.ensure_soft_scene(llm).await;
+            if wants_creature_care(&normalized) {
+                if let Some(events) = self.soft_pet_beat(input, llm).await {
+                    return events;
+                }
+            }
+        }
+        if let Some(name) = detect_missing_entity(
+            &normalized,
+            &self.world,
+            &self.scene,
+            &self.world_doc,
+            &self.soft,
+        ) {
             if is_entity_directed_action(&normalized) && !quest_label(&name) {
                 if let Some(events) = self.author_soft_detail(input, llm).await {
                     return events;
@@ -1376,7 +2076,7 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             return self.resolve_clarify_answer(input, pending, llm).await;
         }
 
-        let route = self.route_line(input, llm).await;
+        let route = crate::turn::route_line(self, input, llm).await;
         let mut events = match route {
             RouteOutcome::Store(line) => {
                 let mut ev = Vec::new();
@@ -1390,7 +2090,8 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 ev.push(GameEvent::Narration(line));
                 ev
             }
-            RouteOutcome::Clarify(prompt) => {
+            RouteOutcome::Clarify(need) => {
+                let prompt = clarify::prompt_for(need, &self.world);
                 let display = prompt.display();
                 self.pending_clarify = Some(PendingClarify {
                     original_line: input.to_string(),
@@ -1433,14 +2134,39 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             ));
         }
 
-        if self.world.player.hp <= 0 && self.ended.is_none() {
-            self.ended = Some(SceneEnd::Death);
-            metrics::inc_rpg_death();
-            info!("scene end: death");
-            events.push(GameEvent::Narration(
-                "💀 Your hit points fall to zero. Darkness takes you. The scene ends.".into(),
-            ));
-            events.push(GameEvent::Ended(SceneEnd::Death));
+        // Injury / scene_end are truth — never gate on HP prose.
+        if self.ended.is_none() && player_is_out(&self.world) {
+            if self.world.player.injuries.is_dead()
+                || (self.world.player.hp <= 0 && !self.world.player.injuries.unconscious)
+            {
+                if !self.world.player.injuries.is_dead() {
+                    self.world.player.injuries.set_death_switch("wounds");
+                }
+                self.set_scene_end(SceneEnd::Death);
+                metrics::inc_rpg_death();
+                info!("scene end: death");
+                let cause = self
+                    .world
+                    .player
+                    .injuries
+                    .death_switch
+                    .as_deref()
+                    .unwrap_or("wounds");
+                let condition = self.world.player.injuries.summary_line();
+                events.push(GameEvent::Narration(format!(
+                    "💀 You fall — {cause}. {condition} The scene ends. Type `reset` to restart."
+                )));
+                events.push(GameEvent::Ended(SceneEnd::Death));
+            } else if self.world.player.injuries.unconscious {
+                self.set_scene_end(SceneEnd::BadEnding);
+                metrics::inc_rpg_bad_ending();
+                info!("scene end: bad ending (unconscious)");
+                let condition = self.world.player.injuries.summary_line();
+                events.push(GameEvent::Narration(format!(
+                    "💀 You are out cold. {condition} The scene ends. Type `reset` to restart."
+                )));
+                events.push(GameEvent::Ended(SceneEnd::BadEnding));
+            }
         }
 
         if let Some(GameEvent::Narration(first)) = events
@@ -1452,174 +2178,6 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         }
 
         events
-    }
-
-    async fn scene_bind_purpose(
-        &mut self,
-        input: &str,
-        llm: Option<&dyn LlmClient>,
-    ) -> Option<PurposeResult> {
-        self.ensure_soft_scene(llm).await;
-        let interests = interests_at(&self.world, &self.soft);
-        let candidates = build_scene_candidates(&self.world, &interests);
-        let bind = scene_bind(llm, input, &candidates, &interests).await?;
-        purpose_from_scene_bind(&bind)
-    }
-
-    async fn route_line(&mut self, input: &str, llm: Option<&dyn LlmClient>) -> RouteOutcome {
-        let ctx = RouteContext {
-            world: &self.world,
-            secrets: &self.secrets,
-        };
-        let normalized = self.lexicon.normalize(input);
-
-        if let Some(mark) = crate::rules::player_path_mark(input) {
-            return RouteOutcome::Purpose(purpose_from_player_mark(mark, &normalized));
-        }
-
-        if crate::rounds::is_opaque_command(&normalized) {
-            return RouteOutcome::Store(crate::rounds::unknown_command_line().into());
-        }
-
-        if crate::rounds::is_multi_move_line(&normalized) {
-            return RouteOutcome::Store(crate::rounds::one_command_per_turn_line().into());
-        }
-
-        if let Some(word) = clarify::kernel_word_in_speech(&normalized) {
-            return RouteOutcome::Clarify(clarify::prompt_for(
-                ClarifyNeed::KernelWordInSpeech { word },
-                &self.world,
-            ));
-        }
-
-        if self
-            .lexicon
-            .match_hits(&normalized)
-            .iter()
-            .any(|h| h.entry.id == "command.dict")
-        {
-            return RouteOutcome::Purpose(LexiconRoute::Dict.to_purpose_result());
-        }
-
-        if let Some(name) =
-            detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc)
-        {
-            if is_entity_directed_action(&normalized) {
-                return RouteOutcome::Store(missing_entity_line(&name));
-            }
-        }
-
-        if let Some(hit) = match_rules_normalized(&normalized) {
-            let purpose = PurposeResult::from_rule(&hit);
-            // Epithet talk / subject look: rules often fire with empty targets — SceneBind fills id.
-            if should_scene_bind_fill(&purpose, &normalized) {
-                if let Some(mut filled) = self.scene_bind_purpose(input, llm).await {
-                    // Directed talk must stay Talk even if SceneBind wrongly returns Ask for `?`.
-                    if purpose.mode == TurnMode::Talk && filled.mode == TurnMode::Query {
-                        filled.mode = TurnMode::Talk;
-                        filled.action_hint = Some("talk".into());
-                    }
-                    return RouteOutcome::Purpose(filled);
-                }
-            }
-            return RouteOutcome::Purpose(purpose);
-        }
-
-        if let Some(route) = self.lexicon.route(input, &ctx) {
-            return match &route {
-                LexiconRoute::Clarify(need) => {
-                    RouteOutcome::Clarify(clarify::prompt_for(need.clone(), &self.world))
-                }
-                LexiconRoute::TalkSocial {
-                    action_hint,
-                    targets,
-                    topic_id,
-                    ..
-                } => {
-                    let target_label = topic_id
-                        .strip_prefix("actor.")
-                        .unwrap_or(topic_id.as_str())
-                        .to_string();
-                    if clarify::needs_flavor_vs_social(input, &normalized) {
-                        RouteOutcome::Clarify(clarify::prompt_for(
-                            ClarifyNeed::FlavorVsSocial {
-                                target_label,
-                                action_hint: action_hint.clone(),
-                                targets: targets.clone(),
-                            },
-                            &self.world,
-                        ))
-                    } else {
-                        RouteOutcome::Purpose(route.to_purpose_result())
-                    }
-                }
-                _ => RouteOutcome::Purpose(route.to_purpose_result()),
-            };
-        }
-
-        // Rules/lexicon miss → SceneBind (closed scene list) before Purpose.
-        if let Some(purpose) = self.scene_bind_purpose(input, llm).await {
-            return RouteOutcome::Purpose(purpose);
-        }
-
-        let loc = self.world.location.display_name();
-        let present = self
-            .present_roster_lines()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join("; ");
-        let memory = self.memory_line();
-        let purpose = if let Some(llm) = llm {
-            purpose_classify(llm, input, loc, &present, &memory).await
-        } else {
-            purpose_heuristic(input)
-        };
-
-        // The organ's own ambiguous result is a refusal. Do not rewrite it into chatter or an act.
-        if purpose.mode == TurnMode::Ambiguous && purpose.confidence.is_some() {
-            return RouteOutcome::Purpose(purpose);
-        }
-
-        if purpose.mode == TurnMode::Ambiguous && !clarify::purpose_is_dangerous(&purpose) {
-            let lex_hits = self.lexicon.match_hits(&normalized).len();
-            if clarify::is_unmatched_chatter(&normalized, lex_hits) {
-                return RouteOutcome::FlavorTalk(vec![]);
-            }
-            let fallback = purpose_heuristic(input);
-            if fallback.mode != TurnMode::Ambiguous {
-                return RouteOutcome::Purpose(fallback);
-            }
-            if crate::rules::is_talk_routing_line(&normalized) {
-                return RouteOutcome::Purpose(PurposeResult {
-                    mode: TurnMode::Talk,
-                    targets: crate::rules::extract_npc_targets(&normalized),
-                    summary: Some("talk".into()),
-                    action_hint: Some("talk".into()),
-                    social_act: false,
-                    confidence: Some(0.85),
-                });
-            }
-            return RouteOutcome::Purpose(PurposeResult {
-                mode: TurnMode::Act,
-                targets: vec![],
-                summary: Some("act".into()),
-                action_hint: None,
-                social_act: false,
-                confidence: Some(0.5),
-            });
-        }
-        if clarify::purpose_needs_clarify(&purpose) {
-            return RouteOutcome::Clarify(clarify::prompt_for(
-                ClarifyNeed::LowConfidence {
-                    summary: purpose.summary.clone().unwrap_or_else(|| input.into()),
-                    action_hint: purpose.action_hint.clone(),
-                    targets: purpose.targets.clone(),
-                },
-                &self.world,
-            ));
-        }
-
-        RouteOutcome::Purpose(purpose)
     }
 
     async fn dispatch_purpose(
@@ -1636,25 +2194,26 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             confidence = ?purpose.confidence,
             "rpg purpose"
         );
-        match purpose.mode {
-            TurnMode::Talk => self.handle_talk(input, purpose, llm).await,
-            mode => {
+        match dispatch_for(purpose) {
+            TurnDispatch::Talk => self.handle_talk(input, purpose, llm).await,
+            kind => {
+                let mode = purpose.mode;
                 let mut events = vec![GameEvent::Debug(format!(
                     "Purpose {mode:?} targets=[{}]",
                     purpose.targets.join(",")
                 ))];
-                let rest = match mode {
-                    TurnMode::Query => self.handle_query(input, purpose, llm).await,
-                    TurnMode::Act => self.handle_act(input, purpose, llm).await,
-                    TurnMode::Observe => {
+                let rest = match kind {
+                    TurnDispatch::Query => self.handle_query(input, purpose, llm).await,
+                    TurnDispatch::Act => self.handle_act(input, purpose, llm).await,
+                    TurnDispatch::Observe => {
                         let mut look = purpose.clone();
                         look.action_hint = Some("look".into());
                         self.handle_act(input, &look, llm).await
                     }
-                    TurnMode::Ambiguous => {
+                    TurnDispatch::Ambiguous => {
                         vec![GameEvent::Narration(Self::purpose_refusal_line().into())]
                     }
-                    TurnMode::Talk => unreachable!(),
+                    TurnDispatch::Talk => unreachable!(),
                 };
                 events.extend(rest);
                 events
@@ -1767,7 +2326,9 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
         if let Some(events) = crate::direction::try_specific(self, input, llm).await {
             return events;
         }
-        if let Some(ans) = room_presence_answer(&lower, &self.world, &self.scene, &self.world_doc) {
+        if let Some(ans) =
+            room_presence_answer(&lower, &self.world, &self.scene, &self.world_doc, &self.soft)
+        {
             return vec![GameEvent::Narration(ans)];
         }
         if purpose.action_hint.as_deref() == Some("dict") {
@@ -2095,33 +2656,29 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
             GameEvent::Narration(format_player_display(self.player_display_name(), &parts)),
         ];
         let place = self.world.location.display_name();
-        let beat = if let Some(llm) = llm {
-            generate_action_narration(
-                llm,
-                &ActionNarrationRequest {
-                    player_name: self.player_display_name().into(),
-                    location: place.into(),
-                    action_card: "Self-talk in an empty place. No one answers.".into(),
-                    visible_cards: vec![self.pc_narration_tag()],
-                    visible_facts: vec![],
-                    locked_outcome: vec![
-                        "self_talk=true".into(),
-                        "no_listener=true".into(),
-                        "success=true".into(),
-                    ],
-                    memory: self.memory_line(),
-                    player_line: Some(input.into()),
-                    fallback: format!(
-                        "You speak into the quiet of the {place}. Nothing answers but the room."
-                    ),
-                },
-            )
-            .await
-            .line
-        } else {
-            format!("You speak into the quiet of the {place}. Nothing answers but the room.")
+        let fallback = format!(
+            "You speak into the quiet of the {place}. Nothing answers but the room."
+        );
+        let req = ActionNarrationRequest {
+            player_name: self.player_display_name().into(),
+            location: place.into(),
+            action_card: "Self-talk in an empty place. No one answers.".into(),
+            visible_cards: vec![self.pc_narration_tag()],
+            visible_facts: vec![],
+            locked_outcome: vec![
+                "self_talk=true".into(),
+                "no_listener=true".into(),
+                "success=true".into(),
+            ],
+            memory: self.memory_line(),
+            player_line: Some(input.into()),
+            fallback: fallback.clone(),
+            setting: self.world_doc.setting_summary(),
+            player_card: self.pc_flavor_card(),
         };
-        events.push(GameEvent::Narration(format_narrator_line(&beat)));
+        let (beat, noticed) = paint_committed_action(llm, &req).await;
+        self.commit_paint_noticed(&noticed);
+        events.push(GameEvent::Narration(beat));
         events
     }
 
@@ -2142,29 +2699,49 @@ Shortcuts: look · inventory · help · leave (walk away from this place)"
                 .any(|w| normalized_act.contains(w))
         {
             self.world.player.noticed_storage_seal = true;
-            return vec![GameEvent::Narration(
-                "A panel on the far wall sits a little proud of the others. The seam looks sealed — \
-it will not give without something you do not have yet."
-                    .into(),
-            )];
+            if self.world.player.has_password {
+                // Word known — panel yields; seal breaks; enter storage.
+                self.world.player.storage_seal_broken = true;
+                return self.go_to(Location::StorageRoom, input, llm).await;
+            }
+            let (fallback, locked) =
+                crate::direction::storage_panel_examine(&self.world.player);
+            return self
+                .examine_paint(
+                    llm,
+                    "the proud wall panel",
+                    locked,
+                    Some(input),
+                    fallback,
+                    &[],
+                )
+                .await;
         }
         if let Some(events) = self.combat_utility_act(input, llm).await {
             return events;
         }
         let lower = input.to_lowercase();
+        if let Some(events) = self.deny_take_soft_object(input, llm).await {
+            return events;
+        }
         if let Some(events) = crate::direction::try_specific(self, input, llm).await {
             // Ability path painted the beat; still leave a soft scar when furniture breaks.
             self.maybe_soft_object_scar(input, llm).await;
             return events;
         }
-        if lower.contains("break")
-            || lower.contains("smash")
-            || lower.contains("splinter")
-            || (lower.contains("shove") && (lower.contains("stool") || lower.contains("chair")))
+        if !crate::soft_play::wants_attack_with_soft(&lower)
+            && (lower.contains("break")
+                || lower.contains("smash")
+                || lower.contains("splinter")
+                || lower.contains("shove")
+                || lower.contains("kick"))
         {
             if let Some(events) = self.soft_break_beat(input, llm).await {
                 return events;
             }
+        }
+        if let Some(events) = self.soft_object_use_beat(input, llm).await {
+            return events;
         }
         let plan = self.purpose_to_plan(input, purpose);
         let had_steps = !plan.steps.is_empty();
@@ -2213,9 +2790,13 @@ it will not give without something you do not have yet."
                     ))];
                 }
             }
-            if let Some(name) =
-                detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc)
-            {
+            if let Some(name) = detect_missing_entity(
+                &normalized,
+                &self.world,
+                &self.scene,
+                &self.world_doc,
+                &self.soft,
+            ) {
                 if !quest_label(&name) {
                     if let Some(events) = self.author_soft_detail(input, llm).await {
                         return events;
@@ -2566,6 +3147,7 @@ it will not give without something you do not have yet."
                         &self.world,
                         &self.scene,
                         &self.world_doc,
+                        &self.soft,
                     ) {
                         if !quest_label(&name) {
                             if let Some(events) = self.author_soft_detail(input, llm).await {
@@ -2590,9 +3172,9 @@ it will not give without something you do not have yet."
             PlayerAction::Inventory => {
                 self.say(
                         llm,
-                        "Inventory glance — list only what the player carries right now. No quest spoilers.",
+                        "Inventory glance — list only what the player carries right now. No quest spoilers. No hit points.",
                         vec![
-                            format!("hp={}/{}", self.world.player.hp, self.world.player.max_hp),
+                            format!("condition={}", self.world.player.injuries.summary_line()),
                             format!("gold={}", self.world.player.gold),
                             format!("weapon={}", self.world.player.weapon.display_name()),
                             format!("has_amulet={}", self.world.player.has_amulet),
@@ -2638,8 +3220,26 @@ it will not give without something you do not have yet."
                 self.contested(CheckKind::SeeThroughScam, input, llm, false, None, None)
                     .await
             }
-            PlayerAction::Leave => self.leave(input, llm).await,
-            PlayerAction::Unknown(ref id) if id == "go" => self.stay_put(input, llm).await,
+            PlayerAction::Leave => {
+                // Interior bare leave/exit → porch travel. Ambush only from Outside
+                // or clear grounds abandon ("leave the tavern", …). Amulet leave wins.
+                if self.world.player.has_amulet
+                    || !self.world.location.is_interior()
+                    || wants_abandon_grounds(input)
+                {
+                    self.leave(input, llm).await
+                } else {
+                    self.go_to(Location::Outside, input, llm).await
+                }
+            }
+            PlayerAction::Unknown(ref id) if id == "go" => {
+                // Tag lacked a destination — resolve from the line before staying put.
+                if let Some(loc) = resolve_travel(&self.world, input) {
+                    self.go_to(loc, input, llm).await
+                } else {
+                    self.stay_put(input, llm).await
+                }
+            }
             PlayerAction::Unknown(ref id) if id == "sit" => {
                 self.say(
                     llm,
@@ -2663,9 +3263,13 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 if let Some(events) = self.interact_soft_beat(input, llm).await {
                     return events;
                 }
-                if let Some(name) =
-                    detect_missing_entity(&normalized, &self.world, &self.scene, &self.world_doc)
-                {
+                if let Some(name) = detect_missing_entity(
+                    &normalized,
+                    &self.world,
+                    &self.scene,
+                    &self.world_doc,
+                    &self.soft,
+                ) {
                     if !quest_label(&name) {
                         if let Some(events) = self.author_soft_detail(input, llm).await {
                             return events;
@@ -2755,9 +3359,13 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         if self.world.location == loc {
             return self.stay_put(player_line, llm).await;
         }
+        self.drop_soft_wield();
         let from = self.world.location;
         let seat = self.acting_seat.clone();
         self.world.set_acting_seat_scene(&seat, loc);
+        if loc == Location::StorageRoom && self.world.player.has_password {
+            self.world.player.storage_seal_broken = true;
+        }
         // Soft followers pad along with the acting seat.
         let follow_lines = crate::soft_play::tick_followers(&mut self.soft, loc, &mut self.rng);
         self.ensure_ambient_cast(llm).await;
@@ -2771,6 +3379,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
     }
 
     async fn stay_put(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
+        let _ = (player_line, llm);
         let exits = crate::bind::ways_out(&self.world);
         let listed = if exits.is_empty() {
             "none".to_string()
@@ -2778,20 +3387,10 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             exits.join(" · ")
         };
         let place = self.world.location.display_name();
-        self.say(
-            llm,
-            &format!(
-                "The player tried to leave {place} for a place that is not a way out. They stay. Ways out: {listed}."
-            ),
-            vec![
-                "stayed=true".into(),
-                "scene_changed=false".into(),
-                format!("ways_out={listed}"),
-            ],
-            Some(player_line),
-            format!("You stay in the {place}. Ways out: {listed}."),
-        )
-        .await
+        // Locked line only — free paint just re-describes this room as if they arrived.
+        vec![GameEvent::Narration(format_narrator_line(&format!(
+            "You stay in the {place}. Ways out: {listed}."
+        )))]
     }
 
     async fn sneak_past_dewr(
@@ -3140,6 +3739,8 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                     player_speech: utterance.clone(),
                     locked_outcome,
                     check_success,
+                    setting: self.world_doc.setting_summary(),
+                    player_card: self.pc_flavor_card(),
                 },
             )
             .await
@@ -3574,7 +4175,11 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             let progress_notes =
                 self.grant_progress(ProgressVerb::Talk, ref_id, true, true, Some(&skill_key));
             let _ = progress_notes;
-            match kind {
+            let authored = self
+                .secrets
+                .success_line_for(kind, secret_id.as_deref())
+                .map(str::to_string);
+            let (rust_fallback, mut locked_extra) = match kind {
                 CheckKind::PersuadeGrollPassword => (
                     "*cloak shifts* \"…Fine. Remember this — *grunts a word that settles in your bones*.\"".into(),
                     vec!["gained_door_word=true".into()],
@@ -3584,19 +4189,31 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                     vec!["sally_charmed=true".into()],
                 ),
                 CheckKind::ChallengeDewr => (
-                    "*ears flatten* \"Fine. Scram — before I change my mind.\"".into(),
-                    vec!["dewr_backed_down=true".into()],
+                    "*ears flatten; he panics and scurries from the doorway* \"Fine—door's yours! Don't look so pleased!\"".into(),
+                    vec![
+                        "dewr_backed_down=true".into(),
+                        "dewr_coward_panic=true".into(),
+                    ],
                 ),
                 CheckKind::SeeThroughScam => (
-                    "*ears flatten* \"Fine. Scram.\"".into(),
-                    vec!["scam_called_out=true".into(), "dewr_backed_down=true".into()],
+                    "*ears flatten; he drops the toll act and scurries aside* \"Fine—no toll! Scram!\"".into(),
+                    vec![
+                        "scam_called_out=true".into(),
+                        "dewr_backed_down=true".into(),
+                        "dewr_coward_panic=true".into(),
+                    ],
                 ),
                 CheckKind::ImpressDremis => (
                     "*laughs once, dark and approving* \"You passed.\" *presses a warm amulet into your hand*".into(),
                     vec!["gained_amulet=true".into()],
                 ),
                 CheckKind::SneakPastDewr => unreachable!("sneak uses sneak_past_dewr"),
+            };
+            // Authored beat is program truth for a win — Actor must not invent a refusal.
+            if let Some(ref beat) = authored {
+                locked_extra.push(format!("success_beat={beat}"));
             }
+            (authored.unwrap_or(rust_fallback), locked_extra)
         } else {
             match kind {
                 CheckKind::ChallengeDewr => (
@@ -3650,6 +4267,7 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         self.scene.note_talk(&focus);
 
         let mut events = vec![GameEvent::Narration(report)];
+        // Always Actor LLM (or fallback) — success_beat / situation steer a win, not a refusal.
         events.extend(
             self.npc_reply(
                 &focus,
@@ -3767,23 +4385,21 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         self.world.player.gold -= 5;
-        self.world.player.hp = (self.world.player.hp + 1).min(self.world.player.max_hp);
+        self.world.player.injuries.rest_meal();
+        let condition = self.world.player.injuries.summary_line();
         self.say(
             llm,
-            "Player eats a simple meal. Feels a little stronger.",
+            "Player eats a simple meal. Feels a little steadier. Honor condition. No hit points.",
             vec![
                 "gold_spent=5".into(),
-                "hp_gained=1".into(),
-                format!(
-                    "hp_now={}/{}",
-                    self.world.player.hp, self.world.player.max_hp
-                ),
+                "meal=true".into(),
+                format!("condition={condition}"),
                 format!("gold_now={}", self.world.player.gold),
             ],
             Some(player_line),
             format!(
-                "You eat. -5 gold, +1 HP. Now HP {}/{}, gold {}.",
-                self.world.player.hp, self.world.player.max_hp, self.world.player.gold
+                "You eat. -5 gold. You feel steadier ({condition}). Gold {}.",
+                self.world.player.gold
             ),
         )
         .await
@@ -3813,18 +4429,20 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
                 .await;
         }
         self.world.player.gold -= 25;
-        self.world.player.hp = self.world.player.max_hp;
+        self.world.player.injuries.rest_full();
+        let condition = self.world.player.injuries.summary_line();
         self.say(
             llm,
-            "Player rents a room and sleeps. Fully healed by morning.",
+            "Player rents a room and sleeps. Rested by morning. Honor condition. No hit points.",
             vec![
                 "gold_spent=25".into(),
-                "fully_healed=true".into(),
+                "fully_rested=true".into(),
+                format!("condition={condition}"),
                 format!("gold_now={}", self.world.player.gold),
             ],
             Some(player_line),
             format!(
-                "You rent a room and sleep. Fully healed. Gold {}.",
+                "You rent a room and sleep. Fully rested ({condition}). Gold {}.",
                 self.world.player.gold
             ),
         )
@@ -4478,12 +5096,60 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         tick_hazards(&mut self.world.hazards);
     }
 
+    /// If the fight line names a soft prop, auto-wield it first (room only).
+    async fn maybe_auto_wield_for_fight(
+        &mut self,
+        player_line: &str,
+        llm: Option<&dyn LlmClient>,
+    ) -> Vec<GameEvent> {
+        let lower = player_line.to_lowercase();
+        if !crate::soft_play::wants_attack_with_soft(&lower)
+            && !crate::soft_play::wants_wield_soft(&lower)
+        {
+            return Vec::new();
+        }
+        // Already wielding that object — skip re-grab paint.
+        if let Some(w) = self.soft_wield_in_current_scene() {
+            let sid = crate::soft_play::scene_id(self.world.location);
+            if let Some(scene) = self.soft.scenes.get(sid) {
+                if let Some(interest) = crate::soft_play::find_object_in_line(scene, player_line) {
+                    if interest.id == w.interest_id {
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+        self.soft_wield_beat(player_line, llm)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Spend one improvised use after the PC fights with a soft weapon.
+    fn spend_soft_wield_after_attack(&mut self) -> Option<(String, bool, u32)> {
+        let wield = self.soft_wield_in_current_scene()?.clone();
+        let sid = wield.scene.clone();
+        let scene = self.soft.scenes.get(&sid)?;
+        let interest = scene
+            .interests
+            .iter()
+            .find(|i| i.id == wield.interest_id)?
+            .clone();
+        let (left, broke) =
+            crate::soft_play::spend_improvised_use(&mut self.soft, &sid, &interest);
+        if broke {
+            self.world.player.soft_wield = None;
+        }
+        Some((wield.label, broke, left))
+    }
+
     async fn fight(
         &mut self,
         npc: Option<NpcId>,
         player_line: &str,
         llm: Option<&dyn LlmClient>,
     ) -> Vec<GameEvent> {
+        let mut events = self.maybe_auto_wield_for_fight(player_line, llm).await;
+
         let target = npc.unwrap_or(match self.world.location {
             Location::StorageRoom => NpcId::Dremis,
             Location::Outside => NpcId::Dewr,
@@ -4491,50 +5157,58 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
         });
 
         if target == NpcId::Sally {
-            return self
-                .say(
+            events.extend(
+                self.say(
                     llm,
                     "Blocked — she has no weapon and won't fight.",
                     vec!["blocked=true".into()],
                     Some(player_line),
                     "She has no weapon and won't fight you.".into(),
                 )
-                .await;
+                .await,
+            );
+            return events;
         }
         if target == NpcId::Dewr
             && !matches!(self.world.location, Location::Outside | Location::MainHall)
         {
-            return self
-                .say(
+            events.extend(
+                self.say(
                     llm,
                     "Blocked — no goblin here to fight.",
                     vec!["blocked=true".into()],
                     Some(player_line),
                     "There's no goblin here to fight.".into(),
                 )
-                .await;
+                .await,
+            );
+            return events;
         }
         if target == NpcId::Dremis && self.world.location != Location::StorageRoom {
-            return self
-                .say(
+            events.extend(
+                self.say(
                     llm,
                     "Blocked — no one here to fight.",
                     vec!["blocked=true".into()],
                     Some(player_line),
                     "There's no one here to fight.".into(),
                 )
-                .await;
+                .await,
+            );
+            return events;
         }
         if target == NpcId::Dremis && !self.world.player.aura_cleared {
-            return self
-                .say(
+            events.extend(
+                self.say(
                     llm,
                     "Blocked — dread freezes the player mid-step; cannot fight.",
                     vec!["blocked=true".into(), "aura_pins=true".into()],
                     Some(player_line),
                     "The dread freezes you mid-step. You cannot fight like this.".into(),
                 )
-                .await;
+                .await,
+            );
+            return events;
         }
 
         let (enemy_hp, enemy_max, enemy_weapon, enemy_name) = match target {
@@ -4565,27 +5239,56 @@ Describe settling in — stool, hearth, room noise. No new plot, loot, or quoted
             .unwrap_or_else(|| format!("{enemy_name} — foe in this clash"));
         let combat_cast = [foe_card.clone()];
 
-        let mut events = self
-            .say_with_involved(
-                llm,
-                &format!(
-                    "Combat begins — steel flashes between the PC and {enemy_name}. \
+        let soft = self.soft_wield_in_current_scene().cloned();
+        let mut open_locked = vec![
+            format!("foe={}", enemy_name),
+            "combat_started=true".into(),
+            format!("foe_hp={enemy_hp}/{enemy_max}"),
+        ];
+        let open_card = if let Some(ref w) = soft {
+            open_locked.push(format!("improvised={}", w.label));
+            open_locked.push(format!(
+                "improvised_weapon={}",
+                w.weapon.improvised_kind_tag()
+            ));
+            if let Some(entity) = self.soft.get_entity(&w.scene, &w.interest_id) {
+                if let Some(u) = crate::soft_play::entity_uses(entity) {
+                    open_locked.push(format!("improvised_uses={u}"));
+                }
+            }
+            format!(
+                "Combat begins — PC swings the improvised {} at {enemy_name}. \
+Opening clash only; do not resolve the whole fight. Use both character cards.",
+                w.label
+            )
+        } else {
+            format!(
+                "Combat begins — steel flashes between the PC and {enemy_name}. \
 Opening clash only; do not resolve the whole fight. Use both character cards."
-                ),
-                vec![
-                    format!("foe={}", enemy_name),
-                    "combat_started=true".into(),
-                    format!("foe_hp={enemy_hp}/{enemy_max}"),
-                ],
+            )
+        };
+        events.extend(
+            self.say_with_involved(
+                llm,
+                &open_card,
+                open_locked,
                 Some(player_line),
-                format!("Steel flashes. Combat with {enemy_name} begins!"),
+                if let Some(ref w) = soft {
+                    format!("You lunge with the {}. Combat with {enemy_name} begins!", w.label)
+                } else {
+                    format!("Steel flashes. Combat with {enemy_name} begins!")
+                },
                 &combat_cast,
             )
-            .await;
+            .await,
+        );
 
         let foe_slug = target.slug();
         crate::combat::session::ensure_combat_distance(&mut self.world, foe_slug);
-        let mut player_f = crate::combat::session::player_fighter(&self.world.player);
+        let mut player_f = crate::combat::session::player_fighter_with_weapon(
+            &self.world.player,
+            soft.as_ref().map(|w| w.weapon),
+        );
         let mut enemy_f = match crate::combat::session::npc_mut(&mut self.world, target) {
             Some(npc) => crate::combat::session::npc_fighter(npc, enemy_name),
             None => {
@@ -4708,14 +5411,13 @@ Opening clash only; do not resolve the whole fight. Use both character cards."
             )
         });
         if hit {
+            let used = soft
+                .as_ref()
+                .map(|w| w.weapon)
+                .unwrap_or(self.world.player.weapon);
             let wkey = format!(
                 "weapon:{}",
-                self.world
-                    .player
-                    .weapon
-                    .display_name()
-                    .to_lowercase()
-                    .replace(' ', "_")
+                used.display_name().to_lowercase().replace(' ', "_")
             );
             let notes = self.grant_progress(ProgressVerb::Act, foe_slug, true, true, Some(&wkey));
             for n in notes {
@@ -4723,44 +5425,78 @@ Opening clash only; do not resolve the whole fight. Use both character cards."
             }
         }
 
-        let mut swing_lines: Vec<String> = Vec::new();
+        // Soft improvised weapon spends a use whenever the PC attacked this beat.
+        let player_swung = round_log.events.iter().any(|e| {
+            matches!(
+                e,
+                crate::combat::CombatEvent::Attack { attacker, .. }
+                    if attacker == "You" || attacker == self.world.player.name.as_str()
+            )
+        });
+        let soft_spend = if player_swung && soft.is_some() {
+            self.spend_soft_wield_after_attack()
+        } else {
+            None
+        };
+
         let mut swing_locks: Vec<String> = Vec::new();
-        for line in round_log.narration_fallback().lines() {
-            swing_lines.push(line.to_string());
-        }
-        // Progressive condition line (not full dump).
-        swing_lines.push(format!("🩺 {}", self.world.player.injuries.summary_line()));
         swing_locks.push(round_log.to_prompt_json());
-        for line in &swing_lines {
-            swing_locks.push(format!("exchange_line={line}"));
+        if let Some((label, broke, left)) = &soft_spend {
+            if *broke {
+                swing_locks.push(format!("improvised_broke={label}"));
+            } else {
+                swing_locks.push(format!("improvised_uses={left}"));
+            }
         }
 
-        // Mechanical summary stays visible; Narrator paints after commit.
-        for line in &swing_lines {
-            events.push(GameEvent::Narration(line.clone()));
+        // Director rolls + Narrator feather for the committed exchange.
+        let painted = self
+            .paint_combat_log_beat(
+                llm,
+                player_line,
+                &round_log,
+                &format!("Combat exchange with {enemy_name}."),
+            )
+            .await;
+        events.extend(painted);
+        events.push(GameEvent::Narration(format!(
+            "🩺 {}",
+            self.world.player.injuries.summary_line()
+        )));
+        if let Some((label, broke, left)) = &soft_spend {
+            if *broke {
+                events.push(GameEvent::Narration(format!(
+                    "The {label} shatters and is useless."
+                )));
+            } else {
+                events.push(GameEvent::Narration(format!(
+                    "The {label} strains ({left} use(s) left)."
+                )));
+            }
         }
 
         let enemy_down = enemy_f.injuries.is_dead() || !enemy_f.is_alive();
-        let player_down = player_f.injuries.is_dead() || self.world.player.hp <= 0;
+        let player_fainted = player_f.injuries.unconscious && !player_f.injuries.is_dead();
+        let player_down = player_f.injuries.is_dead() || player_fainted;
 
         if enemy_down {
             let fallback = format!(
-                "☠️ {enemy_name} falls. You stand wounded (vitality {}).",
-                self.world.player.hp
+                "☠️ {enemy_name} falls. You stand wounded ({}).",
+                self.pc_condition_short()
             );
             let mut locked = vec![
                 format!("foe_defeated={}", enemy_name),
-                format!("player_hp={}", self.world.player.hp),
+                format!("condition={}", self.world.player.injuries.summary_line()),
                 "round_log_follows=true".into(),
                 "success=true".into(),
             ];
             locked.extend(swing_locks.clone());
-            events.extend(
-                self.say_with_involved(
+            let result = self
+                .say_with_involved(
                     llm,
                     &format!(
                         "Combat exchange ends — {enemy_name} falls. \
-Use PC and foe cards. Describe ONLY this committed log:\n{}",
+Describe the result. Honor condition and bleed timers. No new loot.\n{}",
                         round_log.to_prompt_json()
                     ),
                     locked,
@@ -4768,8 +5504,17 @@ Use PC and foe cards. Describe ONLY this committed log:\n{}",
                     fallback,
                     &combat_cast,
                 )
-                .await,
+                .await;
+            self.emit_beat(
+                &result
+                    .iter()
+                    .filter_map(|e| match e {
+                        GameEvent::Narration(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
             );
+            events.extend(result);
             if target == NpcId::Dewr && !self.world.player.dewr_scam_cleared {
                 events.extend(
                     self.say_with_involved(
@@ -4785,21 +5530,42 @@ Use PC and foe cards. Describe ONLY this committed log:\n{}",
                 events.extend(self.clear_scam_and_enter(Some(player_line), llm).await);
             }
         } else if player_down {
-            events.extend(
-                self.say_with_involved(
-                    llm,
-                    "Player collapses under the assault. Use PC and foe cards. Honor locked defeat.",
-                    {
-                        let mut locked = vec!["player_down=true".into(), "success=false".into()];
-                        locked.extend(swing_locks.clone());
-                        locked
-                    },
-                    Some(player_line),
-                    "💀 You collapse under the assault.".into(),
-                    &combat_cast,
+            let (card, fallback, mut locked) = if player_fainted {
+                (
+                    "Player faints from wounds / blood loss. Honor unconscious. Do not invent a clean kill if they only fainted.",
+                    "💀 You faint under the assault — blood loss takes you down.".into(),
+                    vec![
+                        "player_down=true".into(),
+                        "player_unconscious=true".into(),
+                        "success=false".into(),
+                        format!("condition={}", self.world.player.injuries.summary_line()),
+                    ],
                 )
-                .await,
+            } else {
+                (
+                    "Player is struck down. Honor death switch / defeat.",
+                    "💀 You collapse under the assault.".into(),
+                    vec![
+                        "player_down=true".into(),
+                        "player_dead=true".into(),
+                        "success=false".into(),
+                    ],
+                )
+            };
+            locked.extend(swing_locks.clone());
+            let result = self
+                .say_with_involved(llm, card, locked, Some(player_line), fallback, &combat_cast)
+                .await;
+            self.emit_beat(
+                &result
+                    .iter()
+                    .filter_map(|e| match e {
+                        GameEvent::Narration(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
             );
+            events.extend(result);
         } else if self.world.morale.get_mut(foe_slug).fleeing {
             let band = self.world.distances.open_from(foe_slug, "pc");
             let mut locked = vec![
@@ -4825,54 +5591,62 @@ Use PC and foe cards. Describe ONLY this committed log:\n{}",
                     "{enemy_name} leaves toward the next scene."
                 )));
             }
-        } else {
-            // Ongoing clash — still paint the committed exchange.
-            let fallback = swing_lines
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("The clash with {enemy_name} continues."));
-            let mut locked = vec![
-                format!("foe={}", enemy_name),
-                format!("player_hp={}", self.world.player.hp),
-                "combat_ongoing=true".into(),
-            ];
-            locked.extend(swing_locks);
-            events.extend(
-                self.say_with_involved(
-                    llm,
-                    &format!(
-                        "Combat exchange with {enemy_name} — both still standing. \
-Use PC and foe cards. Honor the locked round log. No new kills or loot.\n{}",
-                        round_log.to_prompt_json()
-                    ),
-                    locked,
-                    Some(player_line),
-                    fallback,
-                    &combat_cast,
-                )
-                .await,
-            );
         }
+        // Ongoing clash: Director+Narrator already painted the exchange above.
 
         events
     }
 
     async fn leave(&mut self, player_line: &str, llm: Option<&dyn LlmClient>) -> Vec<GameEvent> {
+        self.drop_soft_wield();
         if self.world.player.has_amulet {
-            self.ended = Some(SceneEnd::Victory);
+            self.set_scene_end(SceneEnd::Victory);
             metrics::inc_rpg_victory();
             info!("scene end: victory");
+            let outro = self.victory_outro_text();
             let mut events = self.say(
                 llm,
-                "Victory leave — open sky; a maiden on a horse greets the player. Scene ends in triumph.",
-                vec!["victory=true".into(), "has_amulet=true".into()],
+                "Victory leave — honor the authored outro. Scene ends in triumph. No new loot.",
+                vec![
+                    "victory=true".into(),
+                    "has_amulet=true".into(),
+                    format!("outro={outro}"),
+                ],
                 Some(player_line),
-                "🌅 You leave the tavern grounds. A maiden on a horse greets you beneath open sky. \
-🏆 Victory! The scene ends here."
-                    .into(),
+                outro,
             )
             .await;
             events.push(GameEvent::Ended(SceneEnd::Victory));
+            return events;
+        }
+
+        // Last chance — do not ambush on the first abandon without the amulet.
+        if !self.world.player.leave_warned {
+            self.world.player.leave_warned = true;
+            let events = self
+                .say(
+                    llm,
+                    "Player starts to leave the grounds without what they came for. \
+Give a feeling they left something unfinished behind — a tug, unease, unfinished business. \
+Do not name a password or an amulet. Do not start a fight.",
+                    vec![
+                        "leave_warned=true".into(),
+                        "scene_changed=false".into(),
+                        "ambush=false".into(),
+                    ],
+                    Some(player_line),
+                    "You pause at the edge of the grounds. Something unfinished pulls at you — leave again only if you mean it.".into(),
+                )
+                .await;
+            self.emit_beat(
+                &events
+                    .iter()
+                    .filter_map(|e| match e {
+                        GameEvent::Narration(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
             return events;
         }
 
@@ -4889,81 +5663,252 @@ Use PC and foe cards. Honor the locked round log. No new kills or loot.\n{}",
                     .into(),
             )
             .await;
+        self.emit_beat(
+            &events
+                .iter()
+                .filter_map(|e| match e {
+                    GameEvent::Narration(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
 
-        let mut player = Combatant::from_weapon("You", self.world.player.weapon, true);
-        player.hp = self.world.player.hp.max(1);
-        player.max_hp = self.world.player.max_hp;
+        let mut player = Combatant::from_weapon(
+            self.world.player.name.clone(),
+            self.world.player.weapon,
+            true,
+        );
+        // Carry injury sheet into ambush so neck/bleed stay coherent.
+        player.fighter.injuries = self.world.player.injuries.clone();
+        player.sync_hp_public();
 
-        for i in 1..=6 {
+        let goblin_labels = crate::roster::number_names(&vec!["Goblin".to_string(); 6]);
+        for (i, goblin_name) in goblin_labels.into_iter().enumerate() {
+            let round = (i + 1) as u32;
             if !player.is_alive() {
                 break;
             }
-            let goblin = Combatant::from_weapon(format!("Goblin {i}"), Weapon::Knife, false);
-            while player.is_alive() && goblin.hp > 0 {
-                let counter = resolve_attack(&goblin, &mut player, &mut self.rng);
-                events.push(GameEvent::Narration(format_attack(&counter)));
-                if !player.is_alive() {
-                    break;
-                }
-                let mut g = goblin.clone();
-                let atk = resolve_attack(&player, &mut g, &mut self.rng);
-                events.push(GameEvent::Narration(format_attack(&atk)));
-                if !g.is_alive() {
-                    break;
-                }
-                if player.is_alive() && !atk.hit && !counter.hit {
-                    player.hp -= 1;
-                    events.extend(
-                        self.say(
-                            llm,
-                            "Ambush press — bodies wear the player down slightly.",
-                            vec!["chip_damage=1".into(), format!("player_hp={}", player.hp)],
-                            Some(player_line),
-                            "The press of bodies wears you down (-1 HP).".into(),
-                        )
-                        .await,
-                    );
-                }
+            let mut goblin = Combatant::from_weapon(goblin_name, Weapon::Knife, false);
+            // Goblin swing
+            let mut log = crate::combat::RoundLog {
+                round,
+                events: vec![],
+            };
+            crate::combat::resolve_attacker_turn(
+                &goblin.fighter,
+                &mut player.fighter,
+                crate::combat::DistanceBand::Near,
+                &mut log,
+                &mut self.rng,
+            );
+            player.sync_hp_public();
+            let beat = self
+                .paint_combat_log_beat(llm, player_line, &log, "Ambush — goblin strikes.")
+                .await;
+            events.extend(beat);
+            if !player.is_alive() {
+                break;
+            }
+            // Player reply
+            let mut reply_log = crate::combat::RoundLog {
+                round,
+                events: vec![],
+            };
+            crate::combat::resolve_attacker_turn(
+                &player.fighter,
+                &mut goblin.fighter,
+                crate::combat::DistanceBand::Near,
+                &mut reply_log,
+                &mut self.rng,
+            );
+            goblin.sync_hp_public();
+            let beat = self
+                .paint_combat_log_beat(llm, player_line, &reply_log, "Ambush — you strike back.")
+                .await;
+            events.extend(beat);
+            let _ = player.fighter.injuries.tick_bleeds();
+            player.sync_hp_public();
+            if player.fighter.injuries.is_dead() || player.fighter.injuries.unconscious {
                 break;
             }
         }
 
-        if player.is_alive() {
-            player.hp = 0;
-            events.extend(
-                self.say(
-                    llm,
-                    "Final ambush blow — last goblin finds a gap; ambush complete.",
-                    vec!["player_hp=0".into(), "ambush_complete=true".into()],
-                    Some(player_line),
-                    "The last goblin finds a gap in your guard. The ambush is complete.".into(),
-                )
-                .await,
-            );
-        }
+        crate::combat::session::sync_player_from_fighter(&mut self.world.player, &player.fighter);
 
-        self.world.player.hp = player.hp;
-        self.ended = Some(SceneEnd::BadEnding);
+        let faint = player.fighter.injuries.unconscious && !player.fighter.injuries.is_dead();
+        let bleed_cause = player
+            .fighter
+            .injuries
+            .death_switch
+            .clone()
+            .or_else(|| {
+                player
+                    .fighter
+                    .injuries
+                    .injuries
+                    .iter()
+                    .find(|w| w.bleed.is_some())
+                    .map(|w| format!("bleed:{}", w.location))
+            });
+
+        self.set_scene_end(SceneEnd::BadEnding);
         metrics::inc_rpg_bad_ending();
-        info!("scene end: bad ending (ambush)");
-        events.extend(
-            self.say(
-                llm,
-                "Bad ending — player dies in the mud outside the tavern.",
-                vec!["bad_ending=true".into(), "player_dead=true".into()],
-                Some(player_line),
+        info!(faint, ?bleed_cause, "scene end: bad ending (ambush)");
+
+        let (card, locked, fallback) = if faint {
+            (
+                "Player faints from blood loss in the mud after the ambush. Honor unconscious + bleed. Do not invent a clean death if they only fainted.",
+                vec![
+                    "bad_ending=true".into(),
+                    "player_unconscious=true".into(),
+                    format!("cause={}", bleed_cause.as_deref().unwrap_or("blood_loss")),
+                    format!("condition={}", self.world.player.injuries.summary_line()),
+                ],
+                "💀 You faint from blood loss in the mud outside the tavern. Bad ending.".into(),
+            )
+        } else if player.fighter.injuries.is_dead() {
+            (
+                "Player dies in the mud outside the tavern after the ambush. Honor the death switch.",
+                vec![
+                    "bad_ending=true".into(),
+                    "player_dead=true".into(),
+                    format!(
+                        "cause={}",
+                        player
+                            .fighter
+                            .injuries
+                            .death_switch
+                            .as_deref()
+                            .unwrap_or("ambush")
+                    ),
+                ],
                 "💀 You die in the mud outside the tavern. Bad ending.".into(),
             )
-            .await,
+        } else {
+            // Survived the six but still abandon = failure; collapse from exhaustion/wounds.
+            self.world.player.injuries.unconscious = true;
+            (
+                "Ambush ends — player collapses wounded without what they came for. Faint, do not invent loot.",
+                vec![
+                    "bad_ending=true".into(),
+                    "player_unconscious=true".into(),
+                    "ambush_complete=true".into(),
+                ],
+                "💀 You collapse in the mud outside the tavern — unfinished, and finished. Bad ending."
+                    .into(),
+            )
+        };
+
+        let end_beat = self
+            .say(llm, card, locked, Some(player_line), fallback)
+            .await;
+        self.emit_beat(
+            &end_beat
+                .iter()
+                .filter_map(|e| match e {
+                    GameEvent::Narration(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
         );
+        events.extend(end_beat);
         events.push(GameEvent::Ended(SceneEnd::BadEnding));
+        events
+    }
+
+    /// Director (`♟️`) lines then Narrator feather for one committed combat log.
+    async fn paint_combat_log_beat(
+        &mut self,
+        llm: Option<&dyn LlmClient>,
+        player_line: &str,
+        log: &crate::combat::RoundLog,
+        action_card: &str,
+    ) -> Vec<GameEvent> {
+        let director = log.director_lines();
+        let mut events: Vec<GameEvent> = director
+            .iter()
+            .cloned()
+            .map(GameEvent::Narration)
+            .collect();
+        let mut locked: Vec<String> = vec!["combat_swing=true".into()];
+        for line in &director {
+            locked.push(format!("director={line}"));
+        }
+        locked.push(log.to_prompt_json());
+        let fallback = director
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "The exchange lands.".into());
+        let paint = self
+            .say(
+                llm,
+                &format!(
+                    "{action_card}\nHonor ONLY this Director log — describe the swing in second person. No new wounds or loot.\n{}",
+                    director.join("\n")
+                ),
+                locked,
+                Some(player_line),
+                fallback,
+            )
+            .await;
+        events.extend(paint);
+        let out_lines: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        self.emit_beat(&out_lines);
         events
     }
 }
 
+fn scene_end_from_world(world: &crate::state::WorldState) -> Option<SceneEnd> {
+    match world.scene_end.as_deref() {
+        Some("victory") => Some(SceneEnd::Victory),
+        Some("death") => Some(SceneEnd::Death),
+        Some("bad_ending") => Some(SceneEnd::BadEnding),
+        _ => None,
+    }
+}
+
+fn player_is_out(world: &crate::state::WorldState) -> bool {
+    if world.player.injuries.is_dead() {
+        return true;
+    }
+    if matches!(
+        world.scene_end.as_deref(),
+        Some("death") | Some("bad_ending")
+    ) {
+        return true;
+    }
+    // Legacy vitality: out but sheet not yet marked.
+    if world.player.hp <= 0 {
+        return true;
+    }
+    if world.player.injuries.unconscious
+        && matches!(world.scene_end.as_deref(), Some("bad_ending") | Some("death"))
+    {
+        return true;
+    }
+    false
+}
+
 fn resolve_travel(world: &crate::state::WorldState, input: &str) -> Option<crate::state::Location> {
+    // "Leave the kitchen" while in the kitchen → hall, not stay-put on Kitchen.
+    if let Some(dest) = leave_current_room_destination(world, input) {
+        return Some(dest);
+    }
     if let Some(loc) = crate::state::Location::parse_from_text(input) {
-        return Some(loc);
+        // Don't treat "leave the kitchen" (from elsewhere) as go-to-kitchen via bare name.
+        if crate::organs::interpret::leave_names_a_room(input) && loc == world.location {
+            return primary_exit_from(world.location);
+        }
+        if !crate::organs::interpret::leave_names_a_room(input) {
+            return Some(loc);
+        }
+        // Leave a named room that is not here — try exits / ignore.
     }
     if let Some(loc) = crate::bind::travel_exit(world, input) {
         return Some(loc);
@@ -4972,6 +5917,42 @@ fn resolve_travel(world: &crate::state::WorldState, input: &str) -> Option<crate
         return Some(crate::state::Location::MainHall);
     }
     None
+}
+
+/// Exit the room named in a leave line when it matches the current location.
+fn leave_current_room_destination(
+    world: &crate::state::WorldState,
+    input: &str,
+) -> Option<crate::state::Location> {
+    if !crate::organs::interpret::leave_names_a_room(input) {
+        return None;
+    }
+    let lower = input.to_lowercase();
+    let named = if lower.contains("kitchen") {
+        Location::Kitchen
+    } else if lower.contains("upstairs") || lower.contains("bedroom") {
+        Location::Upstairs
+    } else if lower.contains("storage") || lower.contains("cellar") {
+        Location::StorageRoom
+    } else if lower.contains("outside") || lower.contains("street") || lower.contains("porch") {
+        Location::Outside
+    } else if lower.contains("main hall") || lower.contains("hall") {
+        Location::MainHall
+    } else {
+        return None;
+    };
+    if named != world.location {
+        return None;
+    }
+    primary_exit_from(world.location)
+}
+
+fn primary_exit_from(here: Location) -> Option<Location> {
+    match here {
+        Location::Kitchen | Location::Upstairs | Location::StorageRoom => Some(Location::MainHall),
+        Location::MainHall => Some(Location::Outside),
+        Location::Outside => None,
+    }
 }
 
 fn has_pay_intent(lower: &str) -> bool {
@@ -5010,72 +5991,12 @@ fn default_tavern_progress_pools() -> HashMap<String, ProgressPool> {
     m
 }
 
-fn purpose_from_player_mark(mark: crate::rules::PathMark, normalized: &str) -> PurposeResult {
-    match mark {
-        crate::rules::PathMark::Dialog => PurposeResult {
-            mode: TurnMode::Talk,
-            targets: crate::rules::extract_npc_targets(normalized),
-            summary: Some("quoted speech".into()),
-            action_hint: Some("talk".into()),
-            social_act: false,
-            confidence: Some(1.0),
-        },
-        crate::rules::PathMark::Action => PurposeResult {
-            mode: TurnMode::Act,
-            targets: vec![],
-            summary: Some("manipulate".into()),
-            action_hint: Some("manipulate".into()),
-            social_act: false,
-            confidence: Some(1.0),
-        },
-    }
-}
-
 fn format_action_outcome(success: bool, detail: &str) -> String {
     if success {
         format!("✅ Success — {detail}")
     } else {
         format!("❌ Failure — {detail}")
     }
-}
-
-/// When rules hit but left targets empty, SceneBind should resolve who/what.
-fn should_scene_bind_fill(purpose: &PurposeResult, normalized: &str) -> bool {
-    if !purpose.targets.is_empty() {
-        return false;
-    }
-    if purpose.mode == TurnMode::Talk && is_directed_talk_line(normalized) {
-        return true;
-    }
-    if purpose.action_hint.as_deref() == Some("look")
-        && crate::direction::look_names_subject(normalized)
-    {
-        return true;
-    }
-    false
-}
-
-/// Map a closed-set SceneBind hit into a PurposeResult for dispatch.
-fn purpose_from_scene_bind(bind: &SceneBindResult) -> Option<PurposeResult> {
-    let targets: Vec<String> = bind.target.iter().cloned().collect();
-    // Null target: sticky talk, room survey, and exit queries keep their own paths.
-    if targets.is_empty() {
-        return None;
-    }
-    let (mode, action_hint) = match bind.action {
-        SceneAction::Ask => (TurnMode::Query, Some("ask".into())),
-        SceneAction::Look => (TurnMode::Query, Some("look".into())),
-        SceneAction::Talk => (TurnMode::Talk, Some("talk".into())),
-        SceneAction::Act => (TurnMode::Act, None),
-    };
-    Some(PurposeResult {
-        mode,
-        targets,
-        summary: Some(bind.debug_line()),
-        action_hint,
-        social_act: false,
-        confidence: Some(bind.confidence),
-    })
 }
 
 /// Pronouns that resolve against [`TalkSelector`].
@@ -5122,49 +6043,6 @@ fn line_uses_sticky_subject(lower: &str) -> bool {
         || lower.starts_with("please ")
         || lower.starts_with("tell me")
         || lower.starts_with("do you")
-}
-
-/// Directed speech / address — Director may assign a speaker when ambiguous.
-fn is_directed_talk_line(input: &str) -> bool {
-    let lower = crate::slang::normalize(input);
-    const VERBS: &[&str] = &[
-        "say",
-        "tell",
-        "ask",
-        "talk",
-        "speak",
-        "whisper",
-        "shout",
-        "yell",
-        "call",
-        "insult",
-        "threaten",
-        "flirt",
-        "persuade",
-        "convince",
-        "charm",
-        "intimidate",
-        "hey",
-        "hi ",
-        "hello",
-    ];
-    // Bare greeting alone is undirected ambient — handled by ignore beat.
-    let trimmed = lower.trim();
-    if matches!(trimmed, "hello" | "hi" | "hey" | "hello." | "hi." | "hey.") {
-        return false;
-    }
-    VERBS.iter().any(|v| {
-        if *v == "hi " {
-            trimmed.starts_with("hi ") || trimmed.contains(" hi ")
-        } else {
-            trimmed == *v
-                || trimmed.starts_with(&format!("{v} "))
-                || trimmed.contains(&format!(" {v} "))
-                || trimmed.starts_with(&format!("{v},"))
-        }
-    }) || trimmed.contains('!')
-        || trimmed.contains("you ")
-        || trimmed.starts_with("you")
 }
 
 /// "talk to <name>" where the name is not a known NPC or a pronoun.
@@ -5280,26 +6158,6 @@ fn format_check_report(result: &crate::checks::CheckResult) -> String {
         result.total,
         result.dc,
     )
-}
-
-fn format_attack(r: &crate::combat::AttackResult) -> String {
-    if !r.log_line.is_empty() {
-        return r.log_line.clone();
-    }
-    let verb_hit = if r.attacker == "You" { "hit" } else { "hits" };
-    let verb_miss = if r.attacker == "You" {
-        "miss"
-    } else {
-        "misses"
-    };
-    if r.hit {
-        format!(
-            "💥 {} {} {} (wound · vitality now {}).",
-            r.attacker, verb_hit, r.defender, r.defender_hp_after
-        )
-    } else {
-        format!("💨 {} {} {} (miss).", r.attacker, verb_miss, r.defender)
-    }
 }
 
 /// Offline / fail banter when Groll will not discuss the word yet.
@@ -5467,6 +6325,80 @@ mod tests {
                 GameEvent::Narration(s) if s.contains("✅ Success") || s.contains("❌ Failure")
             )),
             "expected explicit outcome banner, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contested_success_uses_authored_secret_line() {
+        let mut game = TavernGame::new(Some(1));
+        assert!(!game.world.player.dewr_backed_down);
+        let events = game
+            .contested(
+                CheckKind::ChallengeDewr,
+                "intimidate the goblin — move aside",
+                None,
+                false,
+                Some(1),
+                Some("dewr_intimidate".into()),
+            )
+            .await;
+        assert!(
+            game.world.player.dewr_backed_down,
+            "success must still grant the canon flag"
+        );
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains('🎲') && text.contains("✅"),
+            "expected success dice report, got {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("scurr")
+                || text.to_lowercase().contains("panic")
+                || text.to_lowercase().contains("coward")
+                || text.to_lowercase().contains("door"),
+            "expected Dewr coward/panic success beat (LLM or fallback), got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contested_groll_success_uses_authored_panel_line() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let events = game
+            .contested(
+                CheckKind::PersuadeGrollPassword,
+                "tell me the password",
+                None,
+                false,
+                Some(1),
+                Some("groll_storage_password".into()),
+            )
+            .await;
+        assert!(game.world.player.has_password);
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            text.contains("panel"),
+            "authored password win should name the panel, got {text}"
+        );
+        assert!(
+            !text.contains("password is "),
+            "must not invent a typeable password, got {text}"
         );
     }
 
@@ -5720,6 +6652,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn arrival_paint_reuses_cached_line_without_second_llm() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.scene.mark_ambient_seeded(Location::MainHall);
+        let llm = FakeLlm::new([
+            r#"{"line":"Cached smoke curls under the rafters.","noticed":[]}"#,
+        ]);
+        let first = game
+            .describe_scene_arrival(Some(&llm as &dyn LlmClient), None)
+            .await;
+        assert!(
+            first[0].contains("Cached smoke"),
+            "expected painted arrival, got {:?}",
+            first[0]
+        );
+        // Leave and return with unchanged room state — empty FakeLlm must not be asked.
+        game.world.location = Location::Outside;
+        game.world.location = Location::MainHall;
+        let empty = FakeLlm::new(Vec::<String>::new());
+        let second = game
+            .describe_scene_arrival(Some(&empty as &dyn LlmClient), None)
+            .await;
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn arrival_paint_misses_when_room_mark_changes() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.scene.mark_ambient_seeded(Location::MainHall);
+        let llm = FakeLlm::new([
+            r#"{"line":"Quiet hall under the rafters.","noticed":[]}"#,
+        ]);
+        let first = game
+            .describe_scene_arrival(Some(&llm as &dyn LlmClient), None)
+            .await;
+        game.world.add_mark(Location::MainHall, "blood_on_floor");
+        let llm2 = FakeLlm::new([
+            r#"{"line":"Fresh blood darkens the floorboards.","noticed":[]}"#,
+        ]);
+        let second = game
+            .describe_scene_arrival(Some(&llm2 as &dyn LlmClient), None)
+            .await;
+        assert!(
+            second[0].contains("Fresh blood"),
+            "expected new paint after mark, got {:?}",
+            second[0]
+        );
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn narrate_here_does_not_reuse_arrival_cache() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.scene.mark_ambient_seeded(Location::MainHall);
+        let llm = FakeLlm::new([
+            r#"{"line":"Arrival smoke under the rafters.","noticed":[]}"#,
+        ]);
+        let arrival = game
+            .describe_scene_arrival(Some(&llm as &dyn LlmClient), None)
+            .await;
+        let look_llm = FakeLlm::new([
+            r#"{"line":"A fresh glance finds the hearth still smoldering.","noticed":[]}"#,
+        ]);
+        let look = game
+            .narrate_here(Some(&look_llm as &dyn LlmClient), Some("look"))
+            .await;
+        assert!(look.contains("fresh glance"), "got {look}");
+        assert_ne!(arrival[0], look);
+        // Cache still serves the arrival paint.
+        let empty = FakeLlm::new(Vec::<String>::new());
+        let again = game
+            .describe_scene_arrival(Some(&empty as &dyn LlmClient), None)
+            .await;
+        assert_eq!(arrival, again);
+    }
+
+    #[tokio::test]
     async fn describe_scene_change_has_transition_and_arrival() {
         let mut game = TavernGame::new(Some(1));
         game.world.location = Location::MainHall;
@@ -5756,6 +6770,14 @@ mod tests {
         assert_eq!(game.world.player.gold, 90);
     }
 
+    #[test]
+    fn pack_bookends_override_intro_and_victory_outro() {
+        let mut game = TavernGame::new(Some(1));
+        game.set_pack_bookends("CUSTOM INTRO LINE", "CUSTOM OUTRO LINE");
+        assert!(game.intro().contains("CUSTOM INTRO"));
+        assert!(game.victory_outro_text().contains("CUSTOM OUTRO"));
+    }
+
     #[tokio::test]
     async fn password_path_victory() {
         let mut game = TavernGame::new(Some(1));
@@ -5773,13 +6795,241 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leave_without_amulet_bad_ending() {
+    async fn leave_without_amulet_warns_then_ambush() {
         let mut game = TavernGame::new(Some(2));
+        let warn = game.handle_line("leave", None).await;
+        assert!(
+            !warn
+                .iter()
+                .any(|e| matches!(e, GameEvent::Ended(SceneEnd::BadEnding))),
+            "first leave must not end the scene: {warn:?}"
+        );
+        assert!(game.world.player.leave_warned);
+        assert!(
+            warn.iter().any(|e| matches!(
+                e,
+                GameEvent::Narration(s) if s.to_lowercase().contains("unfinished")
+                    || s.to_lowercase().contains("pull")
+                    || s.to_lowercase().contains("pause")
+            )),
+            "expected unease warn, got {warn:?}"
+        );
+        let ambush = game.handle_line("leave", None).await;
+        assert!(ambush
+            .iter()
+            .any(|e| matches!(e, GameEvent::Ended(SceneEnd::BadEnding))));
+        assert!(
+            ambush.iter().any(|e| matches!(
+                e,
+                GameEvent::Narration(s) if s.contains("♟️") || s.contains("ambush")
+                    || s.to_lowercase().contains("faint")
+                    || s.to_lowercase().contains("mud")
+                    || s.to_lowercase().contains("knife")
+            )),
+            "expected ambush / combat beats, got {ambush:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_the_kitchen_travels_not_ambush() {
+        let mut game = TavernGame::new(Some(2));
+        game.world.location = Location::Kitchen;
+        game.world.player.dewr_scam_cleared = true;
+        let events = game.handle_line("Leave the Kitchen.", None).await;
+        assert_eq!(game.world.location, Location::MainHall);
+        assert!(!game.world.player.leave_warned);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, GameEvent::Ended(_))),
+            "room leave must not end scene: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                GameEvent::Narration(s) if s.to_lowercase().contains("ambush")
+            )),
+            "must not start ambush: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_from_hall_steps_to_porch_without_ambush() {
+        let mut game = TavernGame::new(Some(4));
+        game.world.player.dewr_scam_cleared = true;
+        game.world.location = Location::MainHall;
+        game.world.dewr.scene = Location::MainHall;
+        let events = game.handle_line("leave", None).await;
+        assert_eq!(game.world.location, Location::Outside);
+        assert!(!game.world.player.leave_warned);
+        assert!(
+            !events.iter().any(|e| matches!(e, GameEvent::Ended(_))),
+            "porch step must not end the scene: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_the_tavern_from_hall_still_warns() {
+        let mut game = TavernGame::new(Some(5));
+        game.world.player.dewr_scam_cleared = true;
+        game.world.location = Location::MainHall;
+        let warn = game.handle_line("leave the tavern", None).await;
+        assert_eq!(game.world.location, Location::MainHall);
+        assert!(game.world.player.leave_warned);
+        assert!(
+            !warn
+                .iter()
+                .any(|e| matches!(e, GameEvent::Ended(SceneEnd::BadEnding))),
+            "first grounds leave warns only: {warn:?}"
+        );
+    }
+
+    #[test]
+    fn injury_summary_shows_bleed_countdown() {
+        use crate::combat::injury::{make_wound, BleedState, InjurySheet};
+        use crate::combat::mechanism::{DamageMechanism, WoundSeverity};
+        let mut sheet = InjurySheet::default();
+        let mut w = make_wound("w1", "neck", DamageMechanism::Cut, WoundSeverity::Deep, false);
+        w.bleed = Some(BleedState {
+            rate: 2,
+            elapsed: 3,
+            faint_at: None,
+            lethal_at: 12,
+        });
+        sheet.apply_wound(w, 8);
+        let line = sheet.summary_line();
+        assert!(
+            line.contains("3/12") && line.to_lowercase().contains("neck"),
+            "got {line}"
+        );
+        sheet.unconscious = true;
+        let faint = sheet.summary_line();
+        assert!(
+            faint.to_lowercase().contains("unconscious") && faint.contains("3/12"),
+            "got {faint}"
+        );
+    }
+
+    #[test]
+    fn director_lines_include_rolls_and_pawn() {
+        use crate::combat::{CombatEvent, RoundLog};
+        let mut log = RoundLog {
+            round: 1,
+            events: vec![CombatEvent::Attack {
+                attacker: "Goblin 1".into(),
+                defender: "You".into(),
+                weapon: "Knife".into(),
+                hit: true,
+                margin: 4,
+                roll_d20: Some(14),
+                attack_total: Some(16),
+                defense_tn: Some(12),
+                damage_roll: Some(5),
+                damage_effective: Some(4),
+                location: Some("Neck".into()),
+                mechanism: Some("cut".into()),
+                severity: Some("deep".into()),
+                bleed_started: true,
+                bleed_elapsed: Some(0),
+                bleed_lethal_at: Some(12),
+                silent: false,
+                dual_wield_penalty: false,
+            }],
+        };
+        let lines = log.director_lines();
+        assert!(lines.iter().any(|l| l.starts_with("♟️") && l.contains("d20 14")));
+        assert!(lines.iter().any(|l| l.contains("Bleed started")));
+        assert!(lines.iter().any(|l| l.contains("Neck") || l.contains("neck")));
+        let _ = &mut log;
+    }
+
+    #[tokio::test]
+    async fn ambush_faint_wording_when_unconscious_bleed() {
+        let mut game = TavernGame::new(Some(2));
+        game.world.player.leave_warned = true;
+        // Force a neck bleed faint path without relying on dice: seed injuries mid-leave via hook.
+        // Pre-seed so first goblin swing + existing sheet can end unconscious.
+        use crate::combat::injury::{make_wound, BleedState};
+        use crate::combat::mechanism::{DamageMechanism, WoundSeverity};
+        let mut w = make_wound("w_neck", "neck", DamageMechanism::Cut, WoundSeverity::Deep, false);
+        w.bleed = Some(BleedState {
+            rate: 3,
+            elapsed: 11,
+            faint_at: None,
+            lethal_at: 12,
+        });
+        game.world.player.injuries.apply_wound(w, 4);
+        game.world.player.injuries.unconscious = true;
         let events = game.handle_line("leave", None).await;
         assert!(events
             .iter()
             .any(|e| matches!(e, GameEvent::Ended(SceneEnd::BadEnding))));
-        assert!(game.world.player.hp <= 0);
+        let joined = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            joined.contains("faint") || joined.contains("blood"),
+            "expected faint/blood-loss wording, got {joined}"
+        );
+        assert!(
+            !joined.contains("you die in the mud")
+                || joined.contains("faint"),
+            "must not prefer plain mud death when fainted: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn combat_director_then_narrator_order_with_fake_llm() {
+        use hexbee_provider::FakeLlm;
+        let mut game = TavernGame::new(Some(7));
+        game.world.location = Location::Outside;
+        game.world.player.dewr_scam_cleared = false;
+        // Dewr fight path uses paint_combat_log_beat.
+        let llm = FakeLlm::new([
+            r#"{"line":"The knife flashes toward your ribs."}"#,
+            r#"{"line":"You answer with a hard cut."}"#,
+            r#"{"line":"The clash continues."}"#,
+            r#"{"line":"Dust settles."}"#,
+            r#"{"line":"More steel."}"#,
+            r#"{"line":"Breath and blood."}"#,
+            r#"{"line":"Another exchange."}"#,
+            r#"{"line":"Still standing."}"#,
+        ]);
+        let events = game
+            .handle_line("I attack Dewr", Some(&llm as &dyn hexbee_provider::LlmClient))
+            .await;
+        let narr: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let first_pawn = narr.iter().position(|s| s.contains("♟️"));
+        assert!(
+            first_pawn.is_some(),
+            "expected Director pawn lines in fight: {narr:?}"
+        );
+        let pawn = first_pawn.unwrap();
+        // After the first Director line, the next Narrator feather must follow (paint_combat_log_beat).
+        let paint_after = narr[pawn + 1..]
+            .iter()
+            .position(|s| s.starts_with("🪶") || s.contains("hard cut") || s.contains("answer"));
+        assert!(
+            paint_after.is_some(),
+            "Narrator paint should follow Director in the exchange: {narr:?}"
+        );
+        assert!(
+            narr[pawn].contains("d20") || narr[pawn].contains("attacks") || narr[pawn].contains("attack"),
+            "Director line should surface rolls/attack: {}",
+            narr[pawn]
+        );
     }
 
     #[tokio::test]
@@ -5809,15 +7059,114 @@ mod tests {
     #[tokio::test]
     async fn food_and_sleep() {
         let mut game = TavernGame::new(Some(3));
-        game.world.player.hp = 5;
         game.world.location = Location::Kitchen;
-        game.handle_line("buy food", None).await;
-        assert_eq!(game.world.player.hp, 6);
+        let meal_ev = game.handle_line("buy food", None).await;
         assert_eq!(game.world.player.gold, 95);
+        let meal = meal_ev
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !meal.to_lowercase().contains("hp") && !meal.to_lowercase().contains("hit point"),
+            "meal must not mention HP: {meal}"
+        );
         game.world.location = Location::Upstairs;
-        game.handle_line("sleep", None).await;
-        assert_eq!(game.world.player.hp, 10);
+        let sleep_ev = game.handle_line("sleep", None).await;
         assert_eq!(game.world.player.gold, 70);
+        let sleep = sleep_ev
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sleep.to_lowercase().contains("hp") && !sleep.to_lowercase().contains("hit point"),
+            "sleep must not mention HP: {sleep}"
+        );
+        assert!(
+            game.world.player.injuries.is_healthy()
+                || game.world.player.injuries.summary_line().contains("Scar")
+                || game.world.player.injuries.summary_line().contains("Healthy"),
+            "rest should leave condition stable: {}",
+            game.world.player.injuries.summary_line()
+        );
+    }
+
+    #[test]
+    fn reconcile_legacy_hp_zero_marks_dead_and_over() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.player.hp = 0;
+        game.world.player.injuries = crate::combat::InjurySheet::default();
+        game.world.scene_end = None;
+        game.ended = None;
+        game.reconcile_loaded_end();
+        assert!(game.is_over(), "must be over before any turn");
+        assert_eq!(game.ending(), Some(SceneEnd::Death));
+        assert_eq!(game.world.scene_end.as_deref(), Some("death"));
+        let cond = game.world.player.injuries.summary_line();
+        assert!(
+            cond.to_lowercase().contains("dead"),
+            "footer condition must show Dead, got {cond}"
+        );
+    }
+
+    #[test]
+    fn reconcile_scene_end_bad_ending_unconscious() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.scene_end = Some("bad_ending".into());
+        game.world.player.injuries.unconscious = true;
+        game.ended = None;
+        game.reconcile_loaded_end();
+        assert!(game.is_over());
+        assert_eq!(game.ending(), Some(SceneEnd::BadEnding));
+    }
+
+    #[tokio::test]
+    async fn epilogue_death_has_no_hp_string() {
+        let mut game = TavernGame::new(Some(2));
+        game.world.player.hp = 0;
+        game.world.player.injuries = crate::combat::InjurySheet::default();
+        // Don't reconcile — exercise handle_line epilogue path.
+        let events = game.handle_line("look", None).await;
+        let joined = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            !joined.contains("hit point") && !joined.contains("hit points"),
+            "no HP prose: {joined}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, GameEvent::Ended(SceneEnd::Death))),
+            "expected death end: {events:?}"
+        );
+        assert!(game.world.scene_end.as_deref() == Some("death"));
+    }
+
+    #[test]
+    fn set_player_look_rejects_blank_keeps_nonempty() {
+        let mut game = TavernGame::new(Some(1));
+        // Career soft-save may carry a prior look — start from the blank sentinel.
+        game.world.player.look = "an ordinary traveler".into();
+        assert!(game.look_is_blank());
+        game.set_player_look("a scarred dwarf with a crooked grin");
+        assert!(!game.look_is_blank());
+        assert!(game.player_look().contains("scarred dwarf"));
+        game.set_player_look("   ");
+        assert!(game.player_look().contains("scarred dwarf"));
     }
 
     #[tokio::test]
@@ -5919,12 +7268,51 @@ mod tests {
         game.set_player_name("Mira");
         let line = game.status_line();
         assert!(line.contains("Mira"), "got {line}");
-        assert!(line.contains("HP"), "got {line}");
+        assert!(line.contains("Healthy") || line.contains("🩹"), "got {line}");
+        assert!(!line.contains("HP"), "status must not show HP numbers: {line}");
+        assert!(!line.contains("No injuries"), "got {line}");
         assert_eq!(
             game.status_line_for("Sally").contains("Sally"),
             true,
             "hot-seat name"
         );
+    }
+
+    #[test]
+    fn pc_flavor_card_uses_condition_not_hp() {
+        let mut game = TavernGame::new(Some(1));
+        game.set_player_name("Mira");
+        game.world.player.look = "a pretty elf with bright eyes".into();
+        game.world.player.sex = crate::state::Sex::Female;
+        let card = game.pc_flavor_card();
+        assert!(card.contains("Mira"), "got {card}");
+        assert!(card.contains("sex=female"), "got {card}");
+        assert!(card.contains("pretty elf"), "got {card}");
+        assert!(
+            card.contains("Healthy")
+                || card.to_lowercase().contains("wound")
+                || card.to_lowercase().contains("bleed")
+                || card.to_lowercase().contains("unconscious"),
+            "got {card}"
+        );
+        assert!(!card.contains("HP"), "got {card}");
+        assert!(!card.contains("STR "), "no ability dump: {card}");
+    }
+
+    #[test]
+    fn view_card_player_and_sally() {
+        let mut game = TavernGame::new(Some(1));
+        game.set_player_name("Mira");
+        game.world.player.look = "an intimidating orc".into();
+        game.world.player.sex = crate::state::Sex::Male;
+        let pc = game.view_card_dump("player");
+        assert!(pc.contains("sex: male"), "got {pc}");
+        assert!(pc.contains("intimidating orc"), "got {pc}");
+        let sally = game.view_card_dump("sally");
+        assert!(sally.contains("sex: female"), "got {sally}");
+        assert!(sally.contains("description:"), "got {sally}");
+        let miss = game.view_card_dump("nobody");
+        assert!(miss.contains("No card"), "got {miss}");
     }
 
     #[tokio::test]
@@ -5937,6 +7325,7 @@ mod tests {
             vec![CharacterCard::ambient(
                 "carter",
                 "a tired carter",
+                crate::state::Sex::Male,
                 "weary",
                 "A road-dusted carter nurses a mug.",
                 "plain",
@@ -6196,6 +7585,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn look_at_broken_stool_paints_broken() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let _ = game.handle_line("I smash the stool.", None).await;
+        let events = game.handle_line("look at the stool", None).await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            text.contains("broken"),
+            "examine after soft scar should paint broken state, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paint_noticed_merges_and_rebinding_works() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::Upstairs;
+        game.world.player.dewr_scam_cleared = true;
+        game.ensure_soft_scene(None).await;
+        // Simulate Narrator paint commit (ambient cast would consume FakeLlm first).
+        crate::soft_play::merge_painted_notices(
+            &mut game.soft,
+            Location::Upstairs,
+            &[
+                crate::soft_play::PaintedNotice {
+                    id: "nightstand".into(),
+                    kind: hexbee_store::SoftInterestKind::Object,
+                    label: "wooden nightstand".into(),
+                },
+                crate::soft_play::PaintedNotice {
+                    id: "journal".into(),
+                    kind: hexbee_store::SoftInterestKind::Object,
+                    label: "leather journal".into(),
+                },
+            ],
+        );
+        let scene = game.soft.scenes.get("upstairs").expect("upstairs soft");
+        assert!(
+            crate::soft_play::find_interest(scene, "journal").is_some(),
+            "journal must persist after paint, interests={:?}",
+            scene.interests
+        );
+        let inv_before = game.world.player.gold;
+        let career_inv_before = game.career.inventory.len();
+        let events = game.handle_line("take the journal", None).await;
+        assert_eq!(game.world.player.gold, inv_before, "no loot from soft take");
+        assert_eq!(
+            game.career.inventory.len(),
+            career_inv_before,
+            "soft take must not add inventory"
+        );
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.to_lowercase().contains("stay")
+                || text.to_lowercase().contains("leave")
+                || text.to_lowercase().contains("put"),
+            "expected take deny flavor, got {text}"
+        );
+        let break_events = game.handle_line("smash the nightstand", None).await;
+        assert!(
+            game.soft
+                .get_entity("upstairs", "nightstand")
+                .is_some_and(|e| e.flags.iter().any(|f| f == "broken")),
+            "expected broken nightstand, events={break_events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grab_stool_wields_without_inventory() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.ensure_soft_scene(None).await;
+        let gold = game.world.player.gold;
+        let inv = game.career.inventory.len();
+        let events = game.handle_line("grab the stool", None).await;
+        let wield = game.world.player.soft_wield.as_ref().expect("soft_wield");
+        assert_eq!(wield.weapon, Weapon::ImprovisedBlunt);
+        assert!(wield.interest_id.contains("stool") || wield.label.contains("stool"));
+        assert_eq!(game.world.player.gold, gold);
+        assert_eq!(game.career.inventory.len(), inv);
+        let uses = game
+            .soft
+            .get_entity(&wield.scene, &wield.interest_id)
+            .and_then(crate::soft_play::entity_uses);
+        assert_eq!(uses, Some(2), "blunt starts with 2 uses, events={events:?}");
+    }
+
+    #[tokio::test]
+    async fn leave_room_drops_soft_wield_keeps_uses() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.ensure_soft_scene(None).await;
+        let _ = game.handle_line("grab the stool", None).await;
+        let wield = game.world.player.soft_wield.clone().expect("wield");
+        let uses_before = crate::soft_play::entity_uses(
+            game.soft
+                .get_entity(&wield.scene, &wield.interest_id)
+                .unwrap(),
+        );
+        let _ = game.go_to(Location::Kitchen, "go to kitchen", None).await;
+        assert!(game.world.player.soft_wield.is_none(), "dropped on leave");
+        let entity = game
+            .soft
+            .get_entity(&wield.scene, &wield.interest_id)
+            .expect("entity remains in hall");
+        assert!(!entity.flags.iter().any(|f| f == "wielded"));
+        assert_eq!(crate::soft_play::entity_uses(entity), uses_before);
+    }
+
+    #[tokio::test]
+    async fn soft_wield_fight_spends_uses_then_breaks() {
+        let mut game = TavernGame::new(Some(42));
+        game.world.location = Location::Outside;
+        game.ensure_soft_scene(None).await;
+        // Seed a stool outside for improvised use.
+        crate::soft_play::merge_painted_notices(
+            &mut game.soft,
+            Location::Outside,
+            &[crate::soft_play::PaintedNotice {
+                id: "street_stool".into(),
+                kind: hexbee_store::SoftInterestKind::Object,
+                label: "wooden stool".into(),
+            }],
+        );
+        let _ = game.handle_line("grab the stool", None).await;
+        assert!(game.world.player.soft_wield.is_some());
+        let _ = game
+            .fight(Some(NpcId::Dewr), "I smash Dewr with the stool", None)
+            .await;
+        let uses = game
+            .soft
+            .get_entity("outside", "street_stool")
+            .and_then(crate::soft_play::entity_uses);
+        assert_eq!(uses, Some(1), "one use spent");
+        assert!(game.world.player.soft_wield.is_some(), "still wielding");
+        let _ = game
+            .fight(Some(NpcId::Dewr), "I hit Dewr with the stool again", None)
+            .await;
+        let entity = game.soft.get_entity("outside", "street_stool").unwrap();
+        assert!(
+            crate::soft_play::entity_is_broken(entity),
+            "broke on second use"
+        );
+        assert!(game.world.player.soft_wield.is_none());
+        // Cannot re-wield broken.
+        let events = game.handle_line("grab the stool", None).await;
+        assert!(game.world.player.soft_wield.is_none());
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.to_lowercase().contains("ruin")
+                || text.to_lowercase().contains("useless")
+                || text.to_lowercase().contains("broken")
+                || text.to_lowercase().contains("won't"),
+            "expected wield deny, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn narrate_here_commits_noticed_from_paint() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::Upstairs;
+        game.world.player.dewr_scam_cleared = true;
+        game.ensure_soft_scene(None).await;
+        game.scene.mark_ambient_seeded(Location::Upstairs);
+        let llm = FakeLlm::new([
+            r#"{"line":"Dust motes hang over a wooden nightstand topped by a leather journal.","noticed":[{"id":"nightstand","kind":"object","label":"wooden nightstand"},{"id":"journal","kind":"object","label":"leather journal"}]}"#,
+        ]);
+        let _ = game
+            .narrate_here(Some(&llm as &dyn LlmClient), Some("look around"))
+            .await;
+        let scene = game.soft.scenes.get("upstairs").expect("upstairs soft");
+        assert!(
+            crate::soft_play::find_interest(scene, "journal").is_some(),
+            "paint noticed must merge, interests={:?}",
+            scene.interests
+        );
+    }
+
+    #[tokio::test]
     async fn stairs_from_the_hall_arrive_upstairs() {
         for line in ["Go up the stairs", "Move up the stairs"] {
             let mut game = TavernGame::new(Some(1));
@@ -6215,6 +7807,21 @@ mod tests {
                 text.contains("stairs") || text.to_lowercase().contains("upstairs"),
                 "arrival should describe the climb, got {text}"
             );
+            assert!(
+                game.take_arrival_narrated(),
+                "{line} should mark the arrival told"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stairs_from_upstairs_arrive_in_hall() {
+        for line in ["Go down stairs.", "go down the stairs"] {
+            let mut game = TavernGame::new(Some(1));
+            game.world.location = Location::Upstairs;
+            game.world.player.dewr_scam_cleared = true;
+            let _events = game.handle_line(line, None).await;
+            assert_eq!(game.world.location, Location::MainHall, "{line}");
             assert!(
                 game.take_arrival_narrated(),
                 "{line} should mark the arrival told"
@@ -6249,6 +7856,93 @@ mod tests {
         game.world.player.dewr_scam_cleared = true;
         let _ = game.handle_line("go to the kitchen", None).await;
         assert_eq!(game.world.location, Location::Kitchen);
+    }
+
+    #[tokio::test]
+    async fn go_without_location_tag_still_resolves_travel() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::Upstairs;
+        game.world.player.dewr_scam_cleared = true;
+        let events = game
+            .apply_action(
+                PlayerAction::Unknown("go".into()),
+                "Go down stairs.",
+                None,
+            )
+            .await;
+        assert_eq!(game.world.location, Location::MainHall);
+        assert!(game.take_arrival_narrated());
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            !text.contains("chambermaid") && !text.contains("you stay"),
+            "unresolved go must travel, not re-paint the old room: {text}"
+        );
+        assert!(
+            text.contains("hall") || text.contains("stairs") || text.contains("descend"),
+            "expected hall arrival, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn go_marks_arrival_so_shell_does_not_repaint() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        let first = game.handle_line("go to the kitchen", None).await;
+        assert_eq!(game.world.location, Location::Kitchen);
+        assert!(
+            game.arrival_narrated,
+            "go_to must claim the arrival before the shell runs"
+        );
+        let told = game.take_arrival_narrated();
+        assert!(told);
+        assert!(!game.arrival_narrated);
+        let first_text = first
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first_text.to_lowercase().contains("kitchen"),
+            "turn must already paint the destination, got {first_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stay_put_does_not_repaint_the_room() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::Upstairs;
+        game.world.player.dewr_scam_cleared = true;
+        let llm = FakeLlm::new([
+            r#"{"line":"The chambermaid pauses by the linen closet in the upstairs hall."}"#,
+        ]);
+        let events = game
+            .stay_put("Go to the moon", Some(&llm as &dyn LlmClient))
+            .await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("You stay"), "got {text}");
+        assert!(
+            !text.to_lowercase().contains("chambermaid"),
+            "failed travel must not re-paint ambient: {text}"
+        );
     }
 
     #[tokio::test]
@@ -6802,8 +8496,12 @@ mod tests {
 
         let roster_before = game.present_roster_lines().join("\n");
         assert!(
-            !roster_before.contains("kitty"),
-            "soft detail must not appear in Present until observed, got {roster_before}"
+            roster_before.contains("kitty"),
+            "soft scene creatures belong on Present once the room is seeded, got {roster_before}"
+        );
+        assert!(
+            !roster_before.contains("kitchen door"),
+            "furniture stays off sticky Present, got {roster_before}"
         );
 
         let animals = game
@@ -6832,17 +8530,14 @@ mod tests {
                 e,
                 GameEvent::Narration(s) if s.starts_with("🪶")
             )),
-            "discovered soft detail should get a dynamic beat, got {pet_kitty:?}"
-        );
-
-        let roster = game.present_roster_lines().join("\n");
-        assert!(
-            roster.contains("kitty"),
-            "observed soft detail may appear in Present, got {roster}"
+            "Present kitty must be pettable, got {pet_kitty:?}"
         );
         assert!(
-            !roster.contains("kitchen door"),
-            "furniture stays off sticky Present, got {roster}"
+            !pet_kitty.iter().any(|e| matches!(
+                e,
+                GameEvent::Narration(s) if s.contains("There is no")
+            )),
+            "must not miss a Present creature, got {pet_kitty:?}"
         );
     }
 
@@ -7388,8 +9083,115 @@ mod tests {
             "looking at the panel should notice the seal, got {text}"
         );
         assert!(
-            text.to_lowercase().contains("panel") || text.to_lowercase().contains("seam"),
-            "expected panel/seam look, got {text}"
+            text.to_lowercase().contains("seal"),
+            "look should name the seal, got {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("unbroken"),
+            "sealed look should say unbroken, got {text}"
+        );
+        assert!(
+            !game.world.player.storage_seal_broken,
+            "look alone must not break the seal"
+        );
+        assert!(
+            !text.to_lowercase().contains("something you do not have"),
+            "look should not coach the quest, got {text}"
+        );
+        assert!(
+            text.contains('🪶') || text.starts_with("🪶"),
+            "offline examine uses Narrator fallback feather, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn look_at_panel_after_seal_broken_names_open_seam() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.world.player.has_password = true;
+        game.world.player.storage_seal_broken = true;
+        let events = game.handle_line("look at the panel", None).await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        assert!(
+            text.contains("broken") || text.contains("ajar"),
+            "open seal look should name broken/ajar state, got {text}"
+        );
+        assert!(
+            !text.contains("unbroken"),
+            "open seal must not still say unbroken, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn press_panel_with_password_opens_storage() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.world.player.has_password = true;
+        let _ = game
+            .handle_line("I press on the panel on the wall.", None)
+            .await;
+        assert!(
+            game.world.player.storage_seal_broken,
+            "password press should break the seal"
+        );
+        assert_eq!(
+            game.world.location,
+            Location::StorageRoom,
+            "password press should yield into storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn go_storage_with_password_breaks_seal() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.world.player.has_password = true;
+        let _ = game.handle_line("go storage", None).await;
+        assert_eq!(game.world.location, Location::StorageRoom);
+        assert!(
+            game.world.player.storage_seal_broken,
+            "entering storage with the word should break the seal"
+        );
+    }
+
+    #[tokio::test]
+    async fn look_at_panel_uses_narrator_paint_when_llm_present() {
+        let mut game = TavernGame::new(Some(1));
+        game.world.location = Location::MainHall;
+        game.world.player.dewr_scam_cleared = true;
+        game.scene.mark_ambient_seeded(Location::MainHall);
+        let llm = FakeLlm::new([
+            r#"{"line":"Wax and iron catch the light — a seal pressed into the proud panel seam.","noticed":[]}"#,
+        ]);
+        let events = game
+            .handle_line("look at the panel", Some(&llm as &dyn LlmClient))
+            .await;
+        let text = events
+            .iter()
+            .filter_map(|e| match e {
+                GameEvent::Narration(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            game.world.player.noticed_storage_seal,
+            "LLM look still notices the seal, got {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("seal") || text.to_lowercase().contains("wax"),
+            "expected painted panel detail, got {text}"
         );
     }
 
@@ -7415,8 +9217,8 @@ mod tests {
             "pressing the panel should notice the seal, got {text}"
         );
         assert!(
-            text.to_lowercase().contains("sealed") || text.to_lowercase().contains("seam"),
-            "expected the sealed panel, got {text}"
+            text.to_lowercase().contains("seal"),
+            "expected the panel seal, got {text}"
         );
         assert!(
             !text.contains("Sally:") && !text.contains("Welcome in"),

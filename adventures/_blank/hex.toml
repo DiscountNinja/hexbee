@@ -1,0 +1,51 @@
+# Blank adventure pack — copy this folder, rename it, change `id` / `name`.
+# The RPG menu scans `adventures/` for hex.toml (or canon/hex.toml) and lists `id` + `name`.
+# Folders starting with `_` are templates and are skipped from the playable list.
+#
+# Play requires a HexModule registered for this `id` (today only bundled `tavern` runs).
+# See NOTES.md → Adaptations.
+
+id = "blank_adventure"
+name = "Blank Adventure (template)"
+version = "0.1.0"
+
+# Optional briefing / ending files (convention; loaded from pack root):
+#   intro.md  — New-game instructions & setting (paginated if long)
+#   outro.md  — Victory ending prose (paginated if long)
+
+[[grants]]
+capability = "store.read"
+kind = "grant"
+writable_paths = []
+
+[[grants]]
+capability = "store.patch"
+kind = "grant"
+writable_paths = [
+    "state.*",
+    "runtime",
+    "runtime.*",
+    "actors.*.inventory",
+    "actors.*.flags",
+    "scenes.*.flags",
+]
+
+[[grants]]
+capability = "transcript.append"
+kind = "grant"
+writable_paths = []
+
+[[grants]]
+capability = "model.complete"
+kind = "grant"
+writable_paths = []
+
+[[grants]]
+capability = "proc.exec"
+kind = "deny"
+writable_paths = []
+
+[[grants]]
+capability = "mail.send"
+kind = "deny"
+writable_paths = []

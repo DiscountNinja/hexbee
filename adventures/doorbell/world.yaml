@@ -1,0 +1,8 @@
+setting: Local door monitoring on the HexBee host.
+tone: Practical, calm, security-minded.
+hard_flags:
+  - local_first_video
+  - default_deny_talk
+soft_details:
+  - Short clips only; phone is not the archive.
+  - Day summary is a scheduled vision job, not free-form chat memory.

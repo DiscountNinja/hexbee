@@ -48,6 +48,11 @@ fn one_bonus() -> i32 {
 pub struct PlayerCareer {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub sex: crate::state::Sex,
+    /// Brief appearance line (species + vibe) for NPC reaction / flavor.
+    #[serde(default = "default_career_look")]
+    pub look: String,
     #[serde(default = "one_level")]
     pub level: u8,
     #[serde(default)]
@@ -92,11 +97,17 @@ fn default_weapon() -> Weapon {
     Weapon::Knife
 }
 
+fn default_career_look() -> String {
+    "an ordinary traveler".into()
+}
+
 impl Default for PlayerCareer {
     fn default() -> Self {
         Self {
             id: "pc".into(),
             name: "You".into(),
+            sex: crate::state::Sex::Male,
+            look: default_career_look(),
             level: 1,
             xp: 0,
             xp_into_level: 0,
@@ -413,6 +424,23 @@ pub fn try_grant(
     out
 }
 
+/// Default-deny front door for adapters (Blackfall and any later pack).
+///
+/// Grants only when `pools` lists `req.reference_id`. An empty or missing pool list is a
+/// no-op: nothing is granted until the pack writes pools. Same result as [`try_grant`], named
+/// so call sites read as a permission check.
+pub fn try_grant_if_allowed(
+    career: &mut PlayerCareer,
+    ledger: &mut ExpSpentLedger,
+    pools: &HashMap<String, ProgressPool>,
+    req: &GrantRequest,
+) -> GrantResult {
+    if pools.is_empty() {
+        return GrantResult::default();
+    }
+    try_grant(career, ledger, pools, req)
+}
+
 /// Default bundled character directory: `<workspace>/characters`.
 pub fn bundled_characters_dir() -> PathBuf {
     crate::module::bundled_workspace_dir().join("characters")
@@ -432,6 +460,40 @@ mod tests {
                 xp_to_next(l + 1)
             );
         }
+    }
+
+    #[test]
+    fn try_grant_if_allowed_denies_without_pools() {
+        let mut career = PlayerCareer::default();
+        let mut ledger = ExpSpentLedger::default();
+        let req = GrantRequest {
+            verb: ProgressVerb::Talk,
+            reference_id: "ogre".into(),
+            success: true,
+            stakes: true,
+            skill_key: None,
+        };
+        let none = HashMap::new();
+        let out = try_grant_if_allowed(&mut career, &mut ledger, &none, &req);
+        assert_eq!((out.character_xp, out.pool_drained), (0, 0));
+        assert!(ledger.spent.is_empty());
+
+        let mut pools = HashMap::new();
+        pools.insert(
+            "ogre".to_string(),
+            ProgressPool {
+                exp_pool: 4,
+                exp_per_beat: 2,
+                max_grants: 2,
+            },
+        );
+        let out = try_grant_if_allowed(&mut career, &mut ledger, &pools, &req);
+        assert_eq!(out.pool_drained, 2);
+        // Unlisted reference id stays denied.
+        let mut other = req.clone();
+        other.reference_id = "queen".into();
+        let out = try_grant_if_allowed(&mut career, &mut ledger, &pools, &other);
+        assert_eq!(out.pool_drained, 0);
     }
 
     #[test]

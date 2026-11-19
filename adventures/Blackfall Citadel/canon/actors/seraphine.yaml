@@ -1,0 +1,30 @@
+# Optional NPC preset — copy and rename. Link from scenes/*.yaml `main:` if needed.
+id: queen
+name: Seraphine
+player_controllable: false
+voice: haughty
+traits:
+  - cautious
+  - mean
+  - drunk
+  - vip
+  - wine
+stats:
+  hp: 8
+  max_hp: 8
+  int: 12
+inventory: [ enchanted dress ]
+flags: []
+known_facts: [ Tyrant queen of Blackfall]
+relationships: { Antagonist }
+temperament: Rude, dismissive
+description: She's a Red Tiefling that shows off her assets, she saunters around and things highly of herself
+weapon: Giant Hammer
+likes: [Wine, humiliating men ]
+taboos:
+  - sober
+  - bordom
+progress:
+  exp_pool: 20
+  exp_per_beat: 1
+  max_grants: 10

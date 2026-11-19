@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Cellar
+name: Cellar
+description: A room packed with wine bottles & food crates
+exits:
+  - Canteena
+  - Hall
+props:
+  - Wine Bottles
+  - Empty Wine Bottles
+  - Barrles of Beer
+  - Barrles of Wheat
+main: null
+occupants: []
+flags:
+  wine_cellar: true

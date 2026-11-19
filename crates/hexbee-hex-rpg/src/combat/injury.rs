@@ -8,6 +8,9 @@ use super::mechanism::{DamageMechanism, WoundSeverity};
 pub struct BleedState {
     pub rate: i32,
     pub elapsed: i32,
+    /// When elapsed >= faint_at, the casualty passes out (if still conscious).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faint_at: Option<i32>,
     /// When elapsed >= lethal_at, death switch fires.
     pub lethal_at: i32,
 }
@@ -105,20 +108,35 @@ impl InjurySheet {
                 self.death_switch.as_deref().unwrap_or("unknown")
             );
         }
-        if self.unconscious {
-            let bleed = self.injuries.iter().any(|w| w.bleed.is_some());
-            return if bleed {
-                "Unconscious and bleeding.".into()
+        let bleeding: Vec<_> = self
+            .injuries
+            .iter()
+            .filter_map(|w| w.bleed.as_ref().map(|b| (w, b)))
+            .collect();
+        let bleed_countdown = if !bleeding.is_empty() {
+            let mut worst = bleeding;
+            worst.sort_by_key(|(_, b)| b.lethal_at.saturating_sub(b.elapsed));
+            let (w, b) = worst[0];
+            let more = if worst.len() > 1 {
+                format!(" +{} more", worst.len() - 1)
             } else {
-                "Unconscious.".into()
+                String::new()
+            };
+            Some(format!(
+                "bleeding {} {}/{} (+{}/tick){more}",
+                w.location, b.elapsed, b.lethal_at, b.rate
+            ))
+        } else {
+            None
+        };
+        if self.unconscious {
+            return match bleed_countdown {
+                Some(b) => format!("Unconscious, {b}"),
+                None => "Unconscious.".into(),
             };
         }
-        let bleeding = self.injuries.iter().filter(|w| w.bleed.is_some()).count();
-        if bleeding > 0 {
-            return format!(
-                "You're bleeding ({bleeding} wound{}).",
-                if bleeding == 1 { "" } else { "s" }
-            );
+        if let Some(b) = bleed_countdown {
+            return b;
         }
         if !self.injuries.is_empty() {
             return format!("{} open wound(s).", self.injuries.len());
@@ -126,12 +144,12 @@ impl InjurySheet {
         if !self.scars.is_empty() {
             return "Scarred but stable.".into();
         }
-        "No injuries.".into()
+        "Healthy.".into()
     }
 
     pub fn full_report(&self) -> String {
         if self.is_healthy() {
-            return "No injuries on record.".into();
+            return "Healthy — no injuries on record.".into();
         }
         let mut lines = Vec::new();
         if let Some(sw) = &self.death_switch {
@@ -182,12 +200,100 @@ impl InjurySheet {
         }
     }
 
+    /// Stump bleed after a limb is torn/crushed off — avulsion-class, faints before lethal.
+    pub fn stump_bleed_state() -> BleedState {
+        let rate = DamageMechanism::Avulsion.base_bleed_rate().max(2);
+        BleedState {
+            rate,
+            elapsed: 0,
+            faint_at: Some(6),
+            lethal_at: 18,
+        }
+    }
+
+    /// Attach stump bleed (avulsion profile) to a wound that lost a limb.
+    pub fn apply_stump_bleed(wound: &mut Wound) {
+        wound.mechanism = DamageMechanism::Avulsion;
+        wound.bleed = Some(Self::stump_bleed_state());
+        if !wound.flags.iter().any(|f| f == "bleeding") {
+            wound.flags.push("bleeding".into());
+        }
+        if !wound.flags.iter().any(|f| f == "stump") {
+            wound.flags.push("stump".into());
+        }
+        // Torn-off limbs hurt enough to threaten KO immediately.
+        wound.pain = wound.pain.max(4 + WoundSeverity::Catastrophic.bleed_scale());
+    }
+
     pub fn set_death_switch(&mut self, cause: impl Into<String>) {
         self.death_switch = Some(cause.into());
         self.unconscious = true;
     }
 
+    /// Light recovery from a meal — ease one light wound or pain; no HP.
+    pub fn rest_meal(&mut self) {
+        if self.is_dead() {
+            return;
+        }
+        if let Some(w) = self
+            .injuries
+            .iter_mut()
+            .filter(|w| w.bleed.is_none())
+            .min_by_key(|w| w.severity.bleed_scale())
+        {
+            w.heal = (w.heal + 30).min(100);
+            w.pain = (w.pain - 1).max(0);
+            if w.heal >= 100 && matches!(w.severity, WoundSeverity::Light) {
+                let id = w.id.clone();
+                let loc = w.location.clone();
+                self.injuries.retain(|x| x.id != id);
+                self.scars.push(Scar {
+                    id,
+                    location: loc,
+                    pain: 0,
+                    permanent: false,
+                });
+            }
+        }
+        self.pain_total = self.injuries.iter().map(|w| w.pain).sum();
+    }
+
+    /// Full rest — stop bleeds, clear unconscious if not dead, mend open wounds into scars.
+    pub fn rest_full(&mut self) {
+        if self.is_dead() {
+            return;
+        }
+        for w in &mut self.injuries {
+            w.bleed = None;
+            w.flags.retain(|f| f != "bleeding");
+            w.heal = 100;
+        }
+        let mut scars = Vec::new();
+        let kept: Vec<_> = self
+            .injuries
+            .drain(..)
+            .filter_map(|w| {
+                if matches!(w.severity, WoundSeverity::Catastrophic) {
+                    Some(w)
+                } else {
+                    scars.push(Scar {
+                        id: w.id.clone(),
+                        location: w.location.clone(),
+                        pain: 0,
+                        permanent: matches!(w.severity, WoundSeverity::Severe),
+                    });
+                    None
+                }
+            })
+            .collect();
+        self.injuries = kept;
+        self.scars.extend(scars);
+        self.unconscious = false;
+        self.pain_total = self.injuries.iter().map(|w| w.pain).sum();
+    }
+
     /// Advance all bleed timers. Returns true if a timer caused death.
+    /// Stump / heavy bleeds may set `unconscious` at `faint_at` before lethality.
     pub fn tick_bleeds(&mut self) -> bool {
         if self.is_dead() {
             return true;
@@ -197,7 +303,13 @@ impl InjurySheet {
                 b.elapsed += b.rate;
                 if b.elapsed >= b.lethal_at {
                     self.death_switch = Some(format!("bleed:{}", w.id));
+                    self.unconscious = true;
                     return true;
+                }
+                if let Some(faint) = b.faint_at {
+                    if b.elapsed >= faint {
+                        self.unconscious = true;
+                    }
                 }
             }
         }
@@ -273,9 +385,12 @@ impl InjurySheet {
         if risk_roll < 8 {
             // Botched extraction — restart or worsen bleed.
             let rate = w.mechanism.base_bleed_rate() * (w.severity.bleed_scale() + 1);
+            let elapsed = w.bleed.as_ref().map(|b| b.elapsed).unwrap_or(0);
+            let faint_at = w.bleed.as_ref().and_then(|b| b.faint_at);
             w.bleed = Some(BleedState {
                 rate: rate.max(1),
-                elapsed: w.bleed.as_ref().map(|b| b.elapsed).unwrap_or(0),
+                elapsed,
+                faint_at,
                 lethal_at: 20,
             });
             if !w.flags.iter().any(|f| f == "bleeding") {
@@ -318,11 +433,19 @@ pub fn make_wound(
     severity: WoundSeverity,
     carrying: bool,
 ) -> Wound {
-    let rate = mechanism.base_bleed_rate() * severity.bleed_scale();
+    let rate = match mechanism {
+        // Tiger-claw scratches: always a light weep; never a heavy arterial gush.
+        DamageMechanism::Scratch => {
+            let r = mechanism.base_bleed_rate() * severity.bleed_scale().max(1);
+            r.clamp(1, 2)
+        }
+        _ => mechanism.base_bleed_rate() * severity.bleed_scale(),
+    };
     let bleed = if rate > 0 {
         Some(BleedState {
             rate,
             elapsed: 0,
+            faint_at: None,
             lethal_at: 20,
         })
     } else {
@@ -375,6 +498,89 @@ mod tests {
         assert!(!sheet.tick_bleeds());
         assert!(sheet.tick_bleeds());
         assert!(sheet.is_dead());
+    }
+
+    #[test]
+    fn crush_does_not_bleed_naturally() {
+        let w = make_wound(
+            "w1",
+            "arm",
+            DamageMechanism::Crush,
+            WoundSeverity::Severe,
+            true,
+        );
+        assert!(w.bleed.is_none());
+    }
+
+    #[test]
+    fn scratch_weeps_lightly() {
+        let light = make_wound(
+            "s1",
+            "arm",
+            DamageMechanism::Scratch,
+            WoundSeverity::Light,
+            false,
+        );
+        assert_eq!(light.bleed.as_ref().map(|b| b.rate), Some(1));
+        let deep = make_wound(
+            "s2",
+            "arm",
+            DamageMechanism::Scratch,
+            WoundSeverity::Catastrophic,
+            false,
+        );
+        assert_eq!(deep.bleed.as_ref().map(|b| b.rate), Some(2));
+    }
+
+    #[test]
+    fn stump_bleed_faints_then_kills_if_untended() {
+        let mut sheet = InjurySheet::default();
+        let mut w = make_wound(
+            "w1",
+            "leg",
+            DamageMechanism::Crush,
+            WoundSeverity::Catastrophic,
+            true,
+        );
+        w.flags.push("amputate".into());
+        InjurySheet::apply_stump_bleed(&mut w);
+        assert!(w.bleed.is_some());
+        assert_eq!(w.mechanism, DamageMechanism::Avulsion);
+        let faint_at = w.bleed.as_ref().unwrap().faint_at.unwrap();
+        sheet.apply_wound(w, 99);
+        assert!(sheet.missing.iter().any(|m| m == "leg"));
+        // Slow the clock so faint lands before lethal.
+        if let Some(b) = sheet.injuries[0].bleed.as_mut() {
+            b.rate = 2;
+            b.faint_at = Some(4);
+            b.lethal_at = 10;
+        }
+        assert!(!sheet.tick_bleeds()); // elapsed 2
+        assert!(!sheet.unconscious);
+        assert!(!sheet.tick_bleeds()); // elapsed 4 → faint
+        assert!(sheet.unconscious, "stump bleed should cause pass-out at faint_at ({faint_at})");
+        assert!(!sheet.is_dead());
+        assert!(!sheet.tick_bleeds()); // 6
+        assert!(!sheet.tick_bleeds()); // 8
+        assert!(sheet.tick_bleeds()); // 10 lethal
+        assert!(sheet.is_dead());
+    }
+
+    #[test]
+    fn tend_stops_stump_bleed() {
+        let mut sheet = InjurySheet::default();
+        let mut w = make_wound(
+            "stump1",
+            "dominant_arm",
+            DamageMechanism::Crush,
+            WoundSeverity::Catastrophic,
+            true,
+        );
+        InjurySheet::apply_stump_bleed(&mut w);
+        sheet.apply_wound(w, 99);
+        // Catastrophic tend threshold is 150 — use high quality
+        sheet.tend_wound("stump1", 150, 1).unwrap();
+        assert!(sheet.injuries[0].bleed.is_none());
     }
 
     #[test]

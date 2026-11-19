@@ -1,16 +1,15 @@
 {
-  "current_scene": "main_hall",
+  "current_scene": "outside",
   "current_actor": "pc",
   "continue_budget": 1,
   "rng_seed": null,
   "clock": 0,
   "runtime": {
     "attitude": {},
-    "check_fail_counts": {
-      "dewr_intimidate": 1
-    },
-    "clock_beats": 33,
+    "check_fail_counts": {},
+    "clock_beats": 51,
     "dewr": {
+      "activity": "work",
       "alive": true,
       "diseases": {
         "tracks": []
@@ -18,6 +17,7 @@
       "factions": [
         "door_goblins"
       ],
+      "home": "Outside",
       "hp": 8,
       "id": "Dewr",
       "injuries": {
@@ -28,12 +28,17 @@
         "unconscious": false
       },
       "max_hp": 8,
+      "scene": "MainHall",
       "size": "small",
+      "stance": {
+        "alarm": false,
+        "follow_pc": false
+      },
       "weapon": "Knife"
     },
     "discovered_props": [],
     "discovered_soft": [
-      "main_hall_kitty"
+      "main_hall_kitty_2"
     ],
     "distances": {
       "center": {},
@@ -42,6 +47,7 @@
       "prop_tags": {}
     },
     "dremis": {
+      "activity": "idle",
       "alive": true,
       "diseases": {
         "tracks": []
@@ -49,6 +55,7 @@
       "factions": [
         "storage"
       ],
+      "home": "StorageRoom",
       "hp": 20,
       "id": "Dremis",
       "injuries": {
@@ -59,24 +66,33 @@
         "unconscious": false
       },
       "max_hp": 20,
+      "scene": "StorageRoom",
       "size": "medium",
+      "stance": {
+        "alarm": false,
+        "follow_pc": false
+      },
       "weapon": "BattleAxe"
     },
     "exp_spent": {
       "grants": {
-        "dewr": 1
+        "dewr": 1,
+        "groll": 1
       },
       "spent": {
-        "dewr": 2
+        "dewr": 2,
+        "groll": 2
       }
     },
     "first_talk_pending": false,
     "groll": {
+      "activity": "move",
       "alive": true,
       "diseases": {
         "tracks": []
       },
       "factions": [],
+      "home": "MainHall",
       "hp": 8,
       "id": "Groll",
       "injuries": {
@@ -87,18 +103,27 @@
         "unconscious": false
       },
       "max_hp": 8,
+      "scene": "MainHall",
       "size": "medium",
+      "stance": {
+        "alarm": false,
+        "follow_pc": false
+      },
       "weapon": "Mace"
     },
     "hazards": [],
     "last_combat_log": "",
-    "location": "MainHall",
+    "location": "Outside",
     "morale": {
       "by_id": {}
     },
-    "npc_flags": {},
+    "npc_flags": {
+      "sally": [
+        "allows_presence"
+      ]
+    },
     "player": {
-      "aura_cleared": false,
+      "aura_cleared": true,
       "build": {
         "abilities": {
           "cha": 15,
@@ -111,9 +136,9 @@
         "preset": "face",
         "proficiency_bonus": 2,
         "skills": [
-          "sleight_of_hand",
-          "stealth",
-          "investigation",
+          "intimidation",
+          "deception",
+          "perception",
           "insight"
         ]
       },
@@ -132,8 +157,8 @@
       },
       "gold": 100,
       "groll_rebuffed": true,
-      "has_amulet": false,
-      "has_password": false,
+      "has_amulet": true,
+      "has_password": true,
       "hp": 10,
       "injuries": {
         "injuries": [],
@@ -142,11 +167,13 @@
         "scars": [],
         "unconscious": false
       },
+      "leave_warned": false,
+      "look": "A handsome rogue with a sly smile.",
       "max_hp": 10,
       "met_dewr": true,
       "mounted": false,
-      "name": "Jules",
-      "noticed_storage_seal": false,
+      "name": "Julius",
+      "noticed_storage_seal": true,
       "off_hand": null,
       "resources": {
         "ammo": 0,
@@ -156,13 +183,16 @@
       },
       "sally_charmed": false,
       "sally_tip_discount": false,
+      "sex": "male",
       "skill_ranks": {
         "schools": {},
         "trap": "untrained",
         "weapons": {}
       },
+      "storage_seal_broken": true,
       "weapon": "Knife"
     },
+    "presence_ready": true,
     "resource_config": {
       "starting_ammo": 20,
       "starting_mana": 10,
@@ -173,6 +203,7 @@
     "round_gone": [],
     "round_log": [],
     "sally": {
+      "activity": "serve",
       "alive": true,
       "diseases": {
         "tracks": []
@@ -180,6 +211,7 @@
       "factions": [
         "tavern_staff"
       ],
+      "home": "MainHall",
       "hp": 8,
       "id": "Sally",
       "injuries": {
@@ -190,13 +222,24 @@
         "unconscious": false
       },
       "max_hp": 8,
+      "scene": "MainHall",
       "size": "medium",
+      "stance": {
+        "alarm": false,
+        "follow_pc": false
+      },
       "weapon": "None"
     },
+    "scene_end": "victory",
     "scene_heat": 0,
+    "scene_marks": {},
     "school_effects": [],
+    "seat_scenes": {
+      "pc": "Outside"
+    },
     "soft_resolved": [],
     "sword_offer_available": true,
-    "sword_offer_taken": false
+    "sword_offer_taken": false,
+    "table_mode": "pve"
   }
 }

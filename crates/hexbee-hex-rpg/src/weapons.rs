@@ -10,12 +10,20 @@ use crate::combat::proficiency::ProficiencyRank;
 pub enum Weapon {
     Knife,
     Mace,
+    /// Oversized club — crush, long reach (ogre arms).
+    GiantClub,
     BattleAxe,
     RoyalSword,
     Spear,
     WarPick,
     Hammer,
     Bow,
+    /// Soft room prop — short crush (stool, mug, …).
+    ImprovisedBlunt,
+    /// Soft room prop — short cut (glass, shard, …).
+    ImprovisedSharp,
+    /// Soft room prop — long crush (broom, pole, …).
+    ImprovisedReach,
     None,
 }
 
@@ -24,13 +32,42 @@ impl Weapon {
         match self {
             Weapon::Knife => "knife",
             Weapon::Mace => "mace",
+            Weapon::GiantClub => "giant club",
             Weapon::BattleAxe => "battle axe",
             Weapon::RoyalSword => "royal sword",
             Weapon::Spear => "spear",
             Weapon::WarPick => "warpick",
             Weapon::Hammer => "hammer",
             Weapon::Bow => "bow",
+            Weapon::ImprovisedBlunt => "improvised blunt",
+            Weapon::ImprovisedSharp => "improvised sharp",
+            Weapon::ImprovisedReach => "improvised reach",
             Weapon::None => "unarmed",
+        }
+    }
+
+    pub fn is_improvised(self) -> bool {
+        matches!(
+            self,
+            Weapon::ImprovisedBlunt | Weapon::ImprovisedSharp | Weapon::ImprovisedReach
+        )
+    }
+
+    /// Max soft-weapon uses before the prop breaks.
+    pub fn improvised_max_uses(self) -> u32 {
+        match self {
+            Weapon::ImprovisedSharp => 1,
+            Weapon::ImprovisedBlunt | Weapon::ImprovisedReach => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn improvised_kind_tag(self) -> &'static str {
+        match self {
+            Weapon::ImprovisedBlunt => "blunt",
+            Weapon::ImprovisedSharp => "sharp",
+            Weapon::ImprovisedReach => "reach",
+            _ => "none",
         }
     }
 
@@ -58,6 +95,18 @@ impl Weapon {
                 crushing: false,
                 shallow: false,
                 noise: 3,
+                ranged: false,
+            },
+            Weapon::GiantClub => WeaponProfile {
+                die: 10,
+                mechanisms: vec![DamageMechanism::Crush],
+                range: MeleeRangeType::Long,
+                finesse: false,
+                force: true,
+                quiet: false,
+                crushing: true,
+                shallow: false,
+                noise: 4,
                 ranged: false,
             },
             Weapon::Hammer => WeaponProfile {
@@ -131,6 +180,42 @@ impl Weapon {
                 shallow: false,
                 noise: 1,
                 ranged: true,
+            },
+            Weapon::ImprovisedBlunt => WeaponProfile {
+                die: 6,
+                mechanisms: vec![DamageMechanism::Crush],
+                range: MeleeRangeType::Short,
+                finesse: false,
+                force: true,
+                quiet: false,
+                crushing: false,
+                shallow: false,
+                noise: 3,
+                ranged: false,
+            },
+            Weapon::ImprovisedSharp => WeaponProfile {
+                die: 4,
+                mechanisms: vec![DamageMechanism::Cut],
+                range: MeleeRangeType::Short,
+                finesse: true,
+                force: false,
+                quiet: false,
+                crushing: false,
+                shallow: true,
+                noise: 2,
+                ranged: false,
+            },
+            Weapon::ImprovisedReach => WeaponProfile {
+                die: 6,
+                mechanisms: vec![DamageMechanism::Crush],
+                range: MeleeRangeType::Long,
+                finesse: false,
+                force: true,
+                quiet: false,
+                crushing: false,
+                shallow: false,
+                noise: 3,
+                ranged: false,
             },
             Weapon::None => WeaponProfile {
                 die: 4,
@@ -207,5 +292,15 @@ mod tests {
         assert_eq!(weapon_damage_range(Weapon::WarPick), Some((1, 12)));
         assert!(Weapon::Spear.profile().range == MeleeRangeType::Long);
         assert!(Weapon::Knife.profile().shallow);
+    }
+
+    #[test]
+    fn improvised_profiles() {
+        assert_eq!(Weapon::ImprovisedBlunt.profile().die, 6);
+        assert_eq!(Weapon::ImprovisedBlunt.profile().range, MeleeRangeType::Short);
+        assert_eq!(Weapon::ImprovisedSharp.profile().die, 4);
+        assert_eq!(Weapon::ImprovisedReach.profile().range, MeleeRangeType::Long);
+        assert_eq!(Weapon::ImprovisedBlunt.improvised_max_uses(), 2);
+        assert_eq!(Weapon::ImprovisedSharp.improvised_max_uses(), 1);
     }
 }

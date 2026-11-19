@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Laundry
+name: Laundry
+description: A Laundry room full of clothes, armor and weapons.
+exits:
+  - Hallway
+props:
+  - Baskets of clothing
+  - Racks of clubs, rusty spears, rusty swords
+  - Rusty armor - too large
+  - Candelabra
+  - Washtubs
+  - Laundry Chutes
+main: null
+occupants: []
+flags: {}

@@ -1,0 +1,13 @@
+# Place in The Blackfall Citadel.
+id: Library
+name: Library
+description: A large Library floor to ceiling of books.
+exits:
+  - Study
+  - Courtroom
+props:
+  - Cabnets of Books
+  - Candelabra
+main: null
+occupants: []
+flags: {}

@@ -442,7 +442,18 @@ pub fn heuristic_interpret_action(player_text: &str, location: &str) -> ActionTa
     {
         return tag("go", None, Some("hall"), "heuristic: enter");
     }
-    if lower.contains("upstairs") || lower.contains("bedroom") {
+    if lower.contains("downstairs")
+        || lower.contains("down the stairs")
+        || lower.contains("down stairs")
+        || (lower.contains("stairs") && lower.contains("down"))
+    {
+        return tag("go", None, Some("hall"), "heuristic: go downstairs");
+    }
+    if lower.contains("upstairs")
+        || lower.contains("bedroom")
+        || lower.contains("up the stairs")
+        || (lower.contains("stairs") && lower.contains("up"))
+    {
         return tag("go", None, Some("upstairs"), "heuristic: go upstairs");
     }
     if has_word(&lower, "kitchen") {
@@ -534,24 +545,42 @@ fn wants_enter_attempt(lower: &str) -> bool {
             && (lower.contains("in") || lower.contains("pass") || lower.contains("enter")))
 }
 
-/// True only for abandoning the scene / walking away from the grounds.
-/// Never match "let me in", "leave him alone", etc.
-pub fn wants_leave_command(text: &str) -> bool {
+/// True when the line names a room to leave/exit (travel), not abandon the grounds.
+pub fn leave_names_a_room(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    (has_word(&lower, "leave") || has_word(&lower, "exit"))
+        && (lower.contains("kitchen")
+            || lower.contains("upstairs")
+            || lower.contains("bedroom")
+            || lower.contains("storage")
+            || lower.contains("cellar")
+            || lower.contains("outside")
+            || lower.contains("street")
+            || lower.contains("porch")
+            || lower.contains("main hall")
+            || (lower.contains("hall") && !lower.contains("tavern"))
+            || (lower.contains("room") && !lower.contains("tavern")))
+}
+
+/// True when the line means abandon the grounds (ambush path), not step onto the porch.
+/// Bare `leave` / `exit` from an interior room is porch travel — see game Leave dispatch.
+pub fn wants_abandon_grounds(text: &str) -> bool {
     let lower = text.to_lowercase();
     let lower = lower.as_str();
     if wants_enter_attempt(lower) {
         return false;
     }
+    // Named room exit is travel (except "leave the tavern").
+    if leave_names_a_room(lower) && !lower.contains("leave the tavern") {
+        return false;
+    }
     let trimmed = lower
         .trim()
         .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
-    if matches!(
-        trimmed,
-        "leave" | "exit" | "quit scene" | "i'm done" | "im done"
-    ) {
+    if matches!(trimmed, "quit scene" | "i'm done" | "im done") {
         return true;
     }
-    if lower.contains("walk away")
+    lower.contains("walk away")
         || lower.contains("get out of here")
         || lower.contains("leave this place")
         || lower.contains("leave the tavern")
@@ -561,7 +590,27 @@ pub fn wants_leave_command(text: &str) -> bool {
         || lower.contains("im leaving")
         || lower.contains("i am leaving")
         || has_word(lower, "leaving")
-    {
+}
+
+/// True for leave/exit intent: porch step from interior, or abandon when already outside /
+/// when [`wants_abandon_grounds`] matches. Never match "let me in" or "leave him alone".
+pub fn wants_leave_command(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let lower = lower.as_str();
+    if wants_enter_attempt(lower) {
+        return false;
+    }
+    // Room exit is travel — not the failure-state abandon.
+    if leave_names_a_room(lower) && !lower.contains("leave the tavern") {
+        return false;
+    }
+    if wants_abandon_grounds(lower) {
+        return true;
+    }
+    let trimmed = lower
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+    if matches!(trimmed, "leave" | "exit") {
         return true;
     }
     // Bare "leave" as a verb of departure, not "leave me alone" / "leave him".
@@ -1354,10 +1403,27 @@ mod tests {
     fn wants_leave_is_strict() {
         assert!(wants_leave_command("leave"));
         assert!(wants_leave_command("I'm leaving the tavern"));
+        assert!(wants_leave_command("leave the tavern"));
+        assert!(wants_abandon_grounds("leave the tavern"));
+        assert!(wants_abandon_grounds("walk away"));
+        assert!(
+            !wants_abandon_grounds("leave"),
+            "bare leave is porch step from interior, not grounds abandon"
+        );
         assert!(!wants_leave_command(
             "Groll? Why are you refusing to let me in?"
         ));
         assert!(!wants_leave_command("leave me alone"));
+        assert!(
+            !wants_leave_command("Leave the Kitchen."),
+            "room leave is travel, not abandon"
+        );
+        assert!(leave_names_a_room("Leave the Kitchen."));
+        assert!(
+            !wants_leave_command("exit the kitchen"),
+            "exit <room> is travel, not abandon"
+        );
+        assert!(leave_names_a_room("exit the kitchen"));
     }
 
     #[test]

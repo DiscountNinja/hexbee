@@ -1,0 +1,14 @@
+# Place in The Blackfall Citadel.
+id: H11
+name: Hedge Maze
+alias: HM
+description: The end of the maze of bushes. The inner citadel gate is lit by torches.
+exits:
+  - H8
+  - Hall
+props:
+  - dead leaves
+  - empty wine bottles
+main: Ogre
+occupants: []
+flags: {}

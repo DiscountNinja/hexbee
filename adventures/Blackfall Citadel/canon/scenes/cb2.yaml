@@ -1,0 +1,19 @@
+# Place in The Blackfall Citadel.
+id: CB2
+name: Cell Block
+alias: CellBlock
+description: Empty Cell Blocks, looks like the occupants have been cleared out.
+exits:
+  - CB1
+  - S
+  - Pro
+  - PStorage
+props:
+  - Rusty chains
+  - Rusty Iron Bars
+  - Torches
+  - Empty Cells
+main: Ogre_sleepy
+occupants:
+  - Ogre_sleepy
+flags: {}

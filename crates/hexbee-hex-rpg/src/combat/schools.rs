@@ -122,6 +122,7 @@ pub struct SceneHazard {
     pub physical_trap: bool,
 }
 
+#[allow(dead_code)] // public helper; covered by unit tests until travel wires it
 pub fn passage_blocked(effects: &[SchoolEffect], at_prop: &str) -> bool {
     effects.iter().any(|e| {
         e.blocks_passage
@@ -130,6 +131,7 @@ pub fn passage_blocked(effects: &[SchoolEffect], at_prop: &str) -> bool {
     })
 }
 
+#[allow(dead_code)] // test helper for illusion vs conjuration passage rules
 pub fn illusion_blocks_never(effects: &[SchoolEffect], at_prop: &str) -> bool {
     // Helper for tests: any illusion on prop must not block.
     effects

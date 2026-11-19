@@ -1,0 +1,22 @@
+# Player character preset. Chargen may overwrite name/stats in the session save.
+id: pc
+name: You
+player_controllable: true
+voice: plain
+traits: []
+stats:
+  hp: 10
+  max_hp: 10
+inventory: []
+flags: []
+known_facts: []
+relationships: {}
+temperament: determined traveler
+description: The player character.
+weapon: none
+likes: []
+taboos: []
+progress:
+  exp_pool: 0
+  exp_per_beat: 0
+  max_grants: 0

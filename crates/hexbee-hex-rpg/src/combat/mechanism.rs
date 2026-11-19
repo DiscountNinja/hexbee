@@ -39,7 +39,7 @@ impl DamageMechanism {
             "stab" => Some(Self::Stab),
             "crush" => Some(Self::Crush),
             "bite" => Some(Self::Bite),
-            "scratch" => Some(Self::Scratch),
+            "scratch" | "claw" | "claws" => Some(Self::Scratch),
             "penetrate" => Some(Self::Penetrate),
             "burn" | "fire" => Some(Self::Burn),
             "avulsion" => Some(Self::Avulsion),
@@ -51,8 +51,10 @@ impl DamageMechanism {
 
     pub fn base_bleed_rate(self) -> i32 {
         match self {
-            Self::Scratch | Self::Burn | Self::Frostbite | Self::Electricity => 0,
-            Self::Crush => 1,
+            // Crush/blunt: no arterial bleed — danger is structure / limb loss.
+            Self::Burn | Self::Frostbite | Self::Electricity | Self::Crush => 0,
+            // Claw scratches weep — light/minor only (capped in make_wound).
+            Self::Scratch => 1,
             Self::Cut | Self::Bite => 2,
             Self::Stab | Self::Penetrate => 3,
             Self::Avulsion => 4,
@@ -181,5 +183,11 @@ mod tests {
             DamageMechanism::Electricity.electricity_ko_chance(WoundSeverity::Deep),
             20
         );
+    }
+
+    #[test]
+    fn claw_aliases_scratch() {
+        assert_eq!(DamageMechanism::parse("claw"), Some(DamageMechanism::Scratch));
+        assert_eq!(DamageMechanism::parse("claws"), Some(DamageMechanism::Scratch));
     }
 }

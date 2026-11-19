@@ -26,6 +26,12 @@ pub struct ActorSheet {
     pub description: String,
     #[serde(default)]
     pub weapon: String,
+    /// Optional damage mechanism label (`crush` / `blunt`, `cut`, `stab`, …).
+    #[serde(default)]
+    pub weapon_damage: Option<String>,
+    /// Optional reach (`short`, `medium`, `long`).
+    #[serde(default)]
+    pub weapon_reach: Option<String>,
     #[serde(default)]
     pub likes: Vec<String>,
     #[serde(default)]

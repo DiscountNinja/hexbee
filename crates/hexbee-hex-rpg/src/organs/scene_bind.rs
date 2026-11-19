@@ -141,11 +141,7 @@ pub fn build_scene_candidates(
 }
 
 pub fn interests_at(world: &WorldState, soft: &hexbee_store::SoftSave) -> Vec<SoftInterest> {
-    let sid = soft_play::scene_id(world.location);
-    soft.scenes
-        .get(sid)
-        .map(|s| s.interests.clone())
-        .unwrap_or_default()
+    soft_play::interests_in_scene(soft, soft_play::scene_id(world.location))
 }
 
 /// LLM SceneBind — action + target id from the closed candidate list.

@@ -4,9 +4,11 @@ members = [
     "crates/hexbee-core",
     "crates/hexbee-store",
     "crates/hexbee-provider",
+    "crates/hexbee-mcp",
     "crates/hexbee-kernel",
     "crates/hexbee-hex-rpg",
     "crates/hexbee-hex-cards",
+    "crates/hexbee-daemon",
     "crates/hexbee-cli",
 ]
 
@@ -20,9 +22,15 @@ authors = ["Hexbee"]
 hexbee-core = { path = "crates/hexbee-core" }
 hexbee-store = { path = "crates/hexbee-store" }
 hexbee-provider = { path = "crates/hexbee-provider" }
+hexbee-mcp = { path = "crates/hexbee-mcp" }
 hexbee-kernel = { path = "crates/hexbee-kernel" }
 hexbee-hex-rpg = { path = "crates/hexbee-hex-rpg" }
 hexbee-hex-cards = { path = "crates/hexbee-hex-cards" }
+hexbee-daemon = { path = "crates/hexbee-daemon" }
+rmcp = { version = "3.9", default-features = false, features = [
+    "client",
+    "transport-child-process",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -34,3 +42,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 rustyline = "14"
+crossterm = "0.28"

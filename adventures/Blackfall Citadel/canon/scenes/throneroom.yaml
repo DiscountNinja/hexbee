@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: Throneroom
+name: Royal Throneroom
+description: Inner Court of the Citadel
+exits:
+  - Royal_Kitchen
+  - Bedroom
+  - Study
+  - Courtroom
+props:
+  - Fancy throne
+  - Candelabra
+main: null
+occupants: []
+flags:
+  saferoom: true

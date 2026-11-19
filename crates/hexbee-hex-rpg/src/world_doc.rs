@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::scene::SceneCoordinator;
-use crate::state::{Location, WorldState};
+use crate::state::{Location, Sex, WorldState};
 
 /// What a soft detail is, when it is more than a one-line note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +43,9 @@ pub struct SoftFlag {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    /// Required for person/animal; omitted on plain object notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sex: Option<Sex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake: Option<SoftStake>,
 }
@@ -54,6 +57,8 @@ pub struct SoftProposal {
     pub name: String,
     pub text: String,
     pub voice: String,
+    /// Required when kind is person or animal.
+    pub sex: Option<Sex>,
     pub stake: SoftStake,
 }
 
@@ -86,6 +91,7 @@ impl WorldDoc {
             .find_map(|line| line.strip_prefix("# ").map(str::trim))
             .unwrap_or("")
             .to_string();
+        let (blurb, tone) = parse_markdown_intro(raw);
         let hard = parse_section_bullets(raw, "Hard facts");
         let hard_flags = if hard.is_empty() {
             parse_section_bullets(raw, "Hard flags")
@@ -94,8 +100,8 @@ impl WorldDoc {
         };
         Self {
             title,
-            blurb: String::new(),
-            tone: String::new(),
+            blurb,
+            tone,
             hard_flags,
             soft_flags,
             dirty: false,
@@ -104,6 +110,29 @@ impl WorldDoc {
 
     pub fn bundled() -> Self {
         Self::parse(include_str!("../canon/world.md"))
+    }
+
+    /// Short genre cue for dialog / narration prompts (~240 chars).
+    pub fn setting_summary(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if !self.title.trim().is_empty() {
+            parts.push(self.title.trim());
+        }
+        if !self.blurb.trim().is_empty() {
+            parts.push(self.blurb.trim());
+        }
+        if !self.tone.trim().is_empty() {
+            parts.push(self.tone.trim());
+        }
+        if parts.is_empty() {
+            return "Low-fantasy tavern period piece.".into();
+        }
+        let joined = parts.join(" — ");
+        if joined.chars().count() > 240 {
+            joined.chars().take(239).collect::<String>() + "…"
+        } else {
+            joined
+        }
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -148,6 +177,9 @@ impl WorldDoc {
         if text.is_empty() {
             return Err("soft detail needs text".into());
         }
+        if matches!(proposal.kind, SoftKind::Person | SoftKind::Animal) && proposal.sex.is_none() {
+            return Err("a person or animal needs sex (male|female)".into());
+        }
         validate_stake(&proposal.stake)?;
         if mentions_blocked(name) || mentions_blocked(text) {
             return Err("that would change the story".into());
@@ -179,6 +211,7 @@ impl WorldDoc {
                     Some(voice.to_string())
                 }
             },
+            sex: proposal.sex,
             stake: stake_or_none(&proposal.stake),
         };
         self.soft_flags.push(flag.clone());
@@ -212,7 +245,22 @@ impl WorldDoc {
     pub fn discovered_present_lines(&self, world: &WorldState) -> Vec<String> {
         self.at_location(world.location)
             .filter(|f| self.is_discovered(world, &f.id))
-            .map(|f| format!("· {}", f.text))
+            .map(|f| {
+                let blob = format!(
+                    "{} {} {}",
+                    f.id,
+                    f.name.as_deref().unwrap_or(""),
+                    f.text
+                );
+                let icon = crate::organs::npc_display_icon(&blob);
+                let label = f
+                    .name
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| format!("{n} — {}", f.text))
+                    .unwrap_or_else(|| f.text.clone());
+                format!("· {icon} {label}")
+            })
             .collect()
     }
 
@@ -303,6 +351,8 @@ struct SoftDetailFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sex: Option<Sex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stake: Option<SoftStake>,
 }
 
@@ -315,6 +365,7 @@ impl SoftFlag {
             kind: self.kind,
             name: self.name.clone(),
             voice: self.voice.clone(),
+            sex: self.sex,
             stake: self.stake.clone().filter(|s| stake_or_none(s).is_some()),
         })
     }
@@ -337,6 +388,37 @@ fn looks_like_yaml_world(raw: &str) -> bool {
         || t.starts_with("hard_flags:")
         || t.starts_with("soft_details:")
         || t.starts_with("---")
+}
+
+/// Intro prose before the first `##` heading; `Tone:` lines become tone, not blurb.
+fn parse_markdown_intro(raw: &str) -> (String, String) {
+    let mut past_title = false;
+    let mut blurb_parts: Vec<String> = Vec::new();
+    let mut tone = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !past_title {
+            if trimmed.starts_with("# ") {
+                past_title = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            break;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("Tone:")
+            .or_else(|| trimmed.strip_prefix("tone:"))
+        {
+            tone = rest.trim().to_string();
+            continue;
+        }
+        blurb_parts.push(trimmed.to_string());
+    }
+    (blurb_parts.join(" "), tone)
 }
 
 fn parse_yaml_world(raw: &str) -> Option<WorldDoc> {
@@ -362,6 +444,7 @@ fn parse_yaml_world(raw: &str) -> Option<WorldDoc> {
             kind: detail.kind,
             name: detail.name.filter(|n| !n.trim().is_empty()),
             voice: detail.voice.filter(|n| !n.trim().is_empty()),
+            sex: detail.sex.or_else(|| infer_sex_from_text(text)),
             stake: detail.stake.as_ref().and_then(stake_or_none),
         });
     }
@@ -461,6 +544,7 @@ fn seed_soft_from_place_prose(raw: &str) -> Vec<SoftFlag> {
                         kind: Some(SoftKind::Animal),
                         name: Some("kitty".into()),
                         voice: None,
+                        sex: Some(Sex::Female),
                         stake: None,
                     });
                 }
@@ -472,6 +556,7 @@ fn seed_soft_from_place_prose(raw: &str) -> Vec<SoftFlag> {
                         kind: Some(SoftKind::Person),
                         name: Some("Sally".into()),
                         voice: None,
+                        sex: Some(Sex::Female),
                         stake: None,
                     });
                 }
@@ -485,6 +570,7 @@ fn seed_soft_from_place_prose(raw: &str) -> Vec<SoftFlag> {
                         kind: Some(SoftKind::Person),
                         name: Some("cook".into()),
                         voice: None,
+                        sex: Some(Sex::Female),
                         stake: None,
                     });
                 }
@@ -552,8 +638,20 @@ fn parse_soft_line(line: &str) -> Option<SoftFlag> {
         kind: None,
         name: None,
         voice: None,
+        sex: None,
         stake: None,
     })
+}
+
+fn infer_sex_from_text(text: &str) -> Option<Sex> {
+    let lower = text.to_lowercase();
+    if lower.contains("female") || lower.contains("she ") || lower.contains(" her ") {
+        Some(Sex::Female)
+    } else if lower.contains("male") || lower.contains(" he ") || lower.contains(" his ") {
+        Some(Sex::Male)
+    } else {
+        None
+    }
 }
 
 fn slug_id(text: &str) -> String {
@@ -666,10 +764,20 @@ fn soften_for_answer(text: &str) -> String {
 
 impl SoftFlag {
     pub fn short_label(&self) -> String {
-        significant_tokens(&self.text)
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "that".into())
+        if let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_lowercase();
+        }
+        let tokens = significant_tokens(&self.text);
+        // Prefer the animal/person noun over adjectives ("sleeping kitty" → kitty).
+        if let Some(animal) = tokens.iter().find(|t| mentions_animal(t)) {
+            return animal.clone();
+        }
+        tokens.first().cloned().unwrap_or_else(|| "that".into())
     }
 }
 
@@ -770,6 +878,76 @@ mod tests {
     }
 
     #[test]
+    fn person_animal_seeds_have_sex() {
+        let doc = WorldDoc::bundled();
+        let kitty = doc
+            .soft_flags
+            .iter()
+            .find(|f| f.id == "main_hall_kitty")
+            .expect("kitty");
+        assert_eq!(kitty.sex, Some(Sex::Female));
+        let cook = doc
+            .soft_flags
+            .iter()
+            .find(|f| f.id == "kitchen_cook")
+            .expect("cook");
+        assert_eq!(cook.sex, Some(Sex::Female));
+    }
+
+    #[test]
+    fn person_proposal_requires_sex() {
+        let mut doc = WorldDoc::default();
+        let err = doc.accept_proposal(
+            Location::Kitchen,
+            SoftProposal {
+                kind: SoftKind::Person,
+                name: "baker".into(),
+                text: "A baker kneads dough.".into(),
+                voice: "warm".into(),
+                sex: None,
+                stake: SoftStake::default(),
+            },
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn markdown_extracts_blurb_and_tone() {
+        let raw = r#"# Sample Inn
+
+A smoky room by a muddy road.
+
+Tone: Candlelight and stew; no modern kitchens.
+
+## Hard facts
+- Stay put.
+"#;
+        let doc = WorldDoc::parse(raw);
+        assert_eq!(doc.title, "Sample Inn");
+        assert!(doc.blurb.contains("smoky room"));
+        assert!(doc.tone.contains("Candlelight"));
+        assert!(!doc.blurb.contains("Tone:"));
+        let summary = doc.setting_summary();
+        assert!(summary.contains("Sample Inn"));
+        assert!(summary.contains("Candlelight"));
+        assert!(summary.chars().count() <= 241);
+    }
+
+    #[test]
+    fn setting_summary_fallback_when_empty() {
+        let doc = WorldDoc::default();
+        assert_eq!(doc.setting_summary(), "Low-fantasy tavern period piece.");
+    }
+
+    #[test]
+    fn bundled_setting_summary_is_period_aware() {
+        let doc = WorldDoc::bundled();
+        let s = doc.setting_summary();
+        assert!(s.contains("Crooked Lantern"));
+        assert!(s.to_lowercase().contains("candlelight") || s.to_lowercase().contains("fantasy"));
+    }
+
+    #[test]
     fn proposal_rejects_plot_and_accepts_an_animal() {
         let mut doc = WorldDoc::bundled();
         let bad = doc.accept_proposal(
@@ -779,6 +957,7 @@ mod tests {
                 name: "amulet".into(),
                 text: "The Amulet of Light sits on the bar.".into(),
                 voice: String::new(),
+                sex: None,
                 stake: SoftStake::default(),
             },
         );
@@ -791,6 +970,7 @@ mod tests {
                     name: "Moth".into(),
                     text: "A grey cat sleeps by the hearth.".into(),
                     voice: "purr".into(),
+                    sex: Some(Sex::Female),
                     stake: SoftStake {
                         dc: Some(10),
                         ..SoftStake::default()

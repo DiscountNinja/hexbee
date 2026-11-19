@@ -1,0 +1,31 @@
+# Place in The Blackfall Citadel.
+id: Hall
+name: Reception Hall
+description: A grand reception hall. Great windows align the walls, a large staircase leading up. Furnature & tables align the walls. Looks like it doubles as a ballroom.
+exits:
+  - H11
+  - Bar
+  - Cellar
+  - Hallway
+  - Courtroom
+  - target: Laundry
+    secret:
+      reveal: pull curtain
+      aliases:
+        - sweep aside curtain
+        - search curtains
+props:
+  - Fancy Chairs
+  - Fancy Tables
+  - Candle Chandeliers
+  - Large red Curtains go from the ceiling to floor.
+  - Candelabra
+main: Ogre_patrol
+occupants:
+  - Ogre
+  - Ogre
+  - Ogre_patrol
+  - Ogre_patrol
+  - Ogre_patrol
+  - Ogre_patrol
+flags: {}

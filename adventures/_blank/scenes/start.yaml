@@ -1,0 +1,14 @@
+# First playable place after intro.md (not the briefing itself).
+id: start
+name: start
+# Optional maze marker: sticky shows "Name (id)"; Paths / go use destination room ids.
+# alias: HM
+description: Describe the room the player enters first.
+exits: []
+props: []
+# Greeter for undirected hello (optional).
+main: null
+# Full cast (archetype ids; repeat the same id for duplicates — hex numbers them).
+# Empty → presence is main alone.
+occupants: []
+flags: {}

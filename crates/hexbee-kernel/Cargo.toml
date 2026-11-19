@@ -10,6 +10,7 @@ description = "HexBee kernel — interpreter, router, capability gate, commands"
 hexbee-core = { workspace = true }
 hexbee-store = { workspace = true }
 hexbee-provider = { workspace = true }
+hexbee-mcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

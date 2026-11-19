@@ -9,13 +9,15 @@ use hexbee_provider::{complete_json_with_retry, DEFAULT_JSON_ATTEMPTS};
 use crate::organs::dialogue::{
     looks_like_fact_dump, looks_like_llm_refusal, looks_like_wrong_speaker_relay,
 };
-use crate::state::NpcId;
+use crate::state::{NpcId, Sex};
 
 /// One ambient extra the model may invent for a room.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AmbientCastEntry {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub sex: Sex,
     #[serde(default)]
     pub temperament: String,
     #[serde(default)]
@@ -37,8 +39,8 @@ pub async fn generate_ambient_cast(
     already_present: &str,
 ) -> Vec<AmbientCastEntry> {
     let system = "Invent 0-2 minor tavern extras for atmosphere only.\n\
-Return ONLY JSON: {\"cast\":[{\"id\":\"slug\",\"name\":\"...\",\"temperament\":\"...\",\"description\":\"one line look\",\"voice\":\"...\"}]}\n\
-Never invent Dewr, Sally, Groll, Dremis, or quest solutions. Keep names ordinary.";
+Return ONLY JSON: {\"cast\":[{\"id\":\"slug\",\"name\":\"...\",\"sex\":\"male|female\",\"temperament\":\"...\",\"description\":\"one line look\",\"voice\":\"...\"}]}\n\
+Never invent Dewr, Sally, Groll, Dremis, or quest solutions. Keep names ordinary. Sex must be male or female.";
     let user = format!(
         "Place: {location}\nAlready here: {}\nFill the room with at most two background people (or animals).",
         if already_present.is_empty() {
@@ -79,6 +81,8 @@ struct SoftProposalJson {
     #[serde(default)]
     voice: String,
     #[serde(default)]
+    sex: String,
+    #[serde(default)]
     dc: Option<i32>,
     #[serde(default)]
     price: Option<i32>,
@@ -97,11 +101,11 @@ pub async fn propose_soft_detail(
     present: &str,
 ) -> Option<crate::world_doc::SoftProposal> {
     let system = "You may add one minor soft detail already implied by the player's line, or refuse.\n\
-Return ONLY JSON: {\"add\":false} or {\"add\":true,\"kind\":\"object|person|animal\",\"name\":\"short\",\"text\":\"one sentence\",\"voice\":\"\",\"dc\":null,\"price\":null,\"attitude\":null,\"heat\":null}\n\
+Return ONLY JSON: {\"add\":false} or {\"add\":true,\"kind\":\"object|person|animal\",\"name\":\"short\",\"text\":\"one sentence\",\"voice\":\"\",\"sex\":\"male|female or omit for object\",\"dc\":null,\"price\":null,\"attitude\":null,\"heat\":null}\n\
 Only a minor object, side character, or animal in this room.\n\
 Never add Dewr, Sally, Groll, Dremis, a password, an amulet, a door tax, or gold.\n\
 Do not complete the open goal. If you add something, let it draw the eye that way without stating the goal or its reward.\n\
-dc, if set, is 8-16. price is a local coin price, not a gift of gold.";
+Person and animal require sex male or female. dc, if set, is 8-16. price is a local coin price, not a gift of gold.";
     let user = format!(
         "Place: {location}\nOpen goal (nudge only): {open_goal}\nAlready here: {present}\nPlayer: {player_line}"
     );
@@ -118,11 +122,24 @@ dc, if set, is 8-16. price is a local coin price, not a gift of gold.";
         "animal" => crate::world_doc::SoftKind::Animal,
         _ => return None,
     };
+    let sex = Sex::parse(&parsed.sex).or_else(|| {
+        if matches!(kind, crate::world_doc::SoftKind::Object) {
+            None
+        } else {
+            Sex::parse(&parsed.text).or(Some(Sex::Male))
+        }
+    });
+    if matches!(kind, crate::world_doc::SoftKind::Person | crate::world_doc::SoftKind::Animal)
+        && sex.is_none()
+    {
+        return None;
+    }
     Some(crate::world_doc::SoftProposal {
         kind,
         name: parsed.name,
         text: parsed.text,
         voice: parsed.voice,
+        sex,
         stake: crate::world_doc::SoftStake {
             attitude: parsed.attitude,
             heat: parsed.heat,
@@ -162,6 +179,7 @@ fn parse_cast_json(text: &str) -> Option<Vec<AmbientCastEntry>> {
             } else {
                 name.to_string()
             },
+            sex: e.sex,
             temperament: if e.temperament.trim().is_empty() {
                 "ordinary".into()
             } else {
@@ -721,13 +739,95 @@ pub fn format_narrator_line(line: &str) -> String {
     out.join("\n")
 }
 
-/// Feed icon for a present character (quest NPC or ambient id/name).
-pub fn npc_display_icon(name: &str) -> &'static str {
-    if let Some(id) = NpcId::parse(name) {
+/// True when `word` appears as its own alphanumeric token (avoids cat⊂catch, bat⊂combat).
+fn icon_token(hay: &str, word: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == word)
+}
+
+/// Feed icon for a present character (quest NPC or ambient id/name/description).
+pub fn npc_display_icon(text: &str) -> &'static str {
+    if let Some(id) = NpcId::parse(text) {
         return id.icon();
     }
-    let key = name.trim().to_lowercase();
-    if key.contains("carter") {
+    let key = text.trim().to_lowercase();
+    // Animals before person roles — "dog"/"cat" must never fall through to 🧑.
+    if icon_token(&key, "dog")
+        || key.contains("hound")
+        || key.contains("puppy")
+        || key.contains("mutt")
+        || key.contains("mastiff")
+        || key.contains("terrier")
+    {
+        "🐕"
+    } else if icon_token(&key, "cat")
+        || key.contains("kitty")
+        || key.contains("kitten")
+        || key.contains("tomcat")
+        || key.contains("tabby")
+    {
+        "🐈"
+    } else if icon_token(&key, "wolf") {
+        "🐺"
+    } else if icon_token(&key, "fox") {
+        "🦊"
+    } else if icon_token(&key, "rat")
+        || icon_token(&key, "mouse")
+        || key.contains("rodent")
+    {
+        "🐀"
+    } else if icon_token(&key, "owl") {
+        "🦉"
+    } else if key.contains("crow") || key.contains("raven") {
+        "🐦"
+    } else if key.contains("bird")
+        || key.contains("sparrow")
+        || key.contains("chicken")
+        || key.contains("rooster")
+        || icon_token(&key, "hen")
+        || key.contains("pigeon")
+    {
+        "🐦"
+    } else if key.contains("horse")
+        || key.contains("pony")
+        || key.contains("mule")
+        || key.contains("donkey")
+        || key.contains("steed")
+    {
+        "🐴"
+    } else if icon_token(&key, "pig") || key.contains("boar") || icon_token(&key, "hog") {
+        "🐷"
+    } else if icon_token(&key, "cow")
+        || icon_token(&key, "ox")
+        || icon_token(&key, "bull")
+        || key.contains("cattle")
+    {
+        "🐄"
+    } else if key.contains("sheep") || icon_token(&key, "lamb") {
+        "🐑"
+    } else if icon_token(&key, "goat") {
+        "🐐"
+    } else if key.contains("rabbit") || icon_token(&key, "hare") || key.contains("bunny") {
+        "🐇"
+    } else if key.contains("snake") || key.contains("serpent") {
+        "🐍"
+    } else if key.contains("spider") {
+        "🕷️"
+    } else if icon_token(&key, "frog") || icon_token(&key, "toad") {
+        "🐸"
+    } else if icon_token(&key, "bat") {
+        "🦇"
+    } else if icon_token(&key, "bear") {
+        "🐻"
+    } else if icon_token(&key, "fish") {
+        "🐟"
+    } else if icon_token(&key, "animal")
+        || icon_token(&key, "creature")
+        || icon_token(&key, "beast")
+        || icon_token(&key, "pet")
+    {
+        "🐾"
+    } else if key.contains("carter") {
         "🛞"
     } else if key.contains("bard") || key.contains("minstrel") {
         "🎻"
@@ -952,6 +1052,17 @@ mod tests {
             let out = finalize_npc_line(bad, "Groll", "Really? Nothing worth trading?", fb);
             assert_eq!(out, fb, "should reject relay: {bad}");
         }
+    }
+
+    #[test]
+    fn animal_icons_use_creature_emoji_not_person() {
+        assert_eq!(npc_display_icon("scruffy dog by the hearth"), "🐕");
+        assert_eq!(npc_display_icon("kitchen_cat a sleepy tabby"), "🐈");
+        assert_eq!(npc_display_icon("kitty"), "🐈");
+        assert_eq!(npc_display_icon("mean rat"), "🐀");
+        assert_eq!(npc_display_icon("catch of the day stew"), "🧑");
+        assert_eq!(npc_display_icon("combat veteran"), "🧑");
+        assert_eq!(npc_display_icon("carter with a wagon"), "🛞");
     }
 
     #[test]

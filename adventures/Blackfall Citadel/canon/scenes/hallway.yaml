@@ -1,0 +1,15 @@
+# Place in The Blackfall Citadel.
+id: Hallway
+name: Service Hallway
+description: A plain stone corridor linking the hall to laundry, barracks, kitchen, and canteen. Torchlight and candelabra.
+exits:
+  - Hall
+  - Laundry
+  - Barracks
+  - Kitchen
+  - Canteena
+props:
+  - Candelabra
+main: null
+occupants: []
+flags: {}

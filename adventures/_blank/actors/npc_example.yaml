@@ -1,0 +1,24 @@
+# Optional NPC preset — copy and rename. Link from scenes/*.yaml `main:` if needed.
+id: npc_example
+name: Example
+player_controllable: false
+voice: measured
+traits:
+  - cautious
+stats:
+  hp: 8
+  max_hp: 8
+inventory: []
+flags: []
+known_facts: []
+relationships: {}
+temperament: wary but polite
+description: A placeholder face for the start scene.
+weapon: none
+likes: []
+taboos:
+  - violence
+progress:
+  exp_pool: 20
+  exp_per_beat: 1
+  max_grants: 10

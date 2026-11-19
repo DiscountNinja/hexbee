@@ -1,0 +1,15 @@
+# Place in The Blackfall Citadel.
+id: Study
+name: Royal Study
+description: Smaller book shelves, Vanity seating and Lounge chairs
+exits:
+  - Library
+  - Throneroom
+  - Living
+props:
+  - Lounge Chairs
+  - Vanities
+  - Candelabra
+main: null
+occupants: []
+flags: {}

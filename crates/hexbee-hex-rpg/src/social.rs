@@ -80,6 +80,29 @@ pub fn wants_social_outcome(input: &str) -> bool {
             && (lower.contains("password") || lower.contains("word") || lower.contains("secret")))
 }
 
+/// Skill a pressure line names by its own words (`intimidate` → Intimidation, …).
+/// `None` when the line pushes but names no skill; the pack's generic skill applies then.
+pub fn pressure_skill_hint(input: &str) -> Option<crate::skills::Skill> {
+    use crate::skills::Skill;
+    let lower = crate::slang::normalize(input);
+    let has = |w: &str| lower.contains(w);
+    if has("intimidate") || has("threaten") || has("or else") || has("creep out") {
+        Some(Skill::Intimidation)
+    } else if has("bluff") || has("deceive") || has("lie to") {
+        Some(Skill::Deception)
+    } else if has("persuade")
+        || has("convince")
+        || has("talk into")
+        || has("charm")
+        || has("flirt")
+        || has("impress")
+    {
+        Some(Skill::Persuasion)
+    } else {
+        None
+    }
+}
+
 /// Social push with no authored secret — generic move bag (compliments, insults, etc.).
 pub fn is_off_book_social(lower: &str) -> bool {
     lower.contains("compliment")

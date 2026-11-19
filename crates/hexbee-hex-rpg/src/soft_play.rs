@@ -1,11 +1,14 @@
 //! Soft scene interests, entities, and dispositions for a session save.
+//!
+//! Soft keys are **string scene ids**, the same ids as `saves/<session>/scenes/<id>.yaml`.
+//! Adapters pass their own ids (a Blackfall room id, a pack scene key). The `Location` helpers
+//! are tavern conveniences that convert through [`scene_id`] and call the `*_in` form.
 
 use hexbee_provider::{complete_json_with_retry, LlmClient};
 use hexbee_store::{
     SoftEntity, SoftInterest, SoftInterestKind, SoftSave, SoftScene, SoftSceneSource,
 };
-use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::state::Location;
 
@@ -282,6 +285,61 @@ fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
+/// Every interest seeded for a scene id. Empty when no soft scene exists yet.
+pub fn interests_in_scene(soft: &SoftSave, scene_id: &str) -> Vec<SoftInterest> {
+    soft.scenes
+        .get(scene_id)
+        .map(|s| s.interests.clone())
+        .unwrap_or_default()
+}
+
+/// Creature interests currently seeded for a location (Present / pet targets).
+pub fn creature_interests_at<'a>(
+    soft: &'a SoftSave,
+    loc: Location,
+) -> Vec<&'a SoftInterest> {
+    creature_interests_in(soft, scene_id(loc))
+}
+
+/// Creature interests for a string scene id (Present / pet targets).
+pub fn creature_interests_in<'a>(soft: &'a SoftSave, scene_id: &str) -> Vec<&'a SoftInterest> {
+    let Some(scene) = soft.scenes.get(scene_id) else {
+        return Vec::new();
+    };
+    scene
+        .interests
+        .iter()
+        .filter(|i| matches!(i.kind, SoftInterestKind::Creature))
+        .collect()
+}
+
+/// True when the soft scene already lists a creature the line is about.
+pub fn line_targets_soft_creature(soft: &SoftSave, loc: Location, line: &str) -> bool {
+    line_targets_soft_creature_in(soft, scene_id(loc), line)
+}
+
+/// [`line_targets_soft_creature`] for a string scene id.
+pub fn line_targets_soft_creature_in(soft: &SoftSave, scene_id: &str, line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let scene = match soft.scenes.get(scene_id) {
+        Some(s) => s,
+        None => return false,
+    };
+    for word in [
+        "kitty", "kitten", "cat", "cats", "dog", "dogs", "animal", "animals", "pet", "pets", "rat",
+    ] {
+        if !lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == word) {
+            continue;
+        }
+        if find_interest(scene, word).is_some_and(|i| {
+            matches!(i.kind, SoftInterestKind::Creature)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Find an interest in this scene by subject word (kitty, stool, …).
 pub fn find_interest<'a>(scene: &'a SoftScene, subject: &str) -> Option<&'a SoftInterest> {
     find_interest_in(&scene.interests, subject)
@@ -335,6 +393,325 @@ fn label_contains_phrase(label: &str, phrase: &str) -> bool {
         .collect();
     hay.windows(needle.len())
         .any(|win| win.iter().zip(needle.iter()).all(|(a, b)| a == b))
+}
+
+/// Fixture the Narrator listed in paint JSON (`noticed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaintedNotice {
+    pub id: String,
+    pub kind: SoftInterestKind,
+    pub label: String,
+}
+
+const MAX_NOTICED_PER_BEAT: usize = 4;
+
+const QUEST_RESERVED_IDS: &[&str] = &["dewr", "sally", "groll", "dremis"];
+
+/// Parse and validate one `noticed` array element from Narrator JSON.
+pub fn accept_painted_notice(id: &str, kind: &str, label: &str) -> Option<PaintedNotice> {
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    if leaks_plot(label) || leaks_plot(id) {
+        return None;
+    }
+    let kind = match kind.trim().to_lowercase().as_str() {
+        "object" | "item" | "thing" => SoftInterestKind::Object,
+        "place" => SoftInterestKind::Place,
+        "creature" | "animal" => SoftInterestKind::Creature,
+        // Characters / quest cast are never minted from paint.
+        _ => return None,
+    };
+    let id = sanitize_id(id);
+    if id.is_empty() || id.len() < 2 {
+        return None;
+    }
+    if QUEST_RESERVED_IDS.contains(&id.as_str()) {
+        return None;
+    }
+    Some(PaintedNotice {
+        id,
+        kind,
+        label: label.chars().take(80).collect(),
+    })
+}
+
+/// Parse `noticed` from a Narrator JSON object value.
+pub fn parse_noticed_value(v: &serde_json::Value) -> Vec<PaintedNotice> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(MAX_NOTICED_PER_BEAT) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        let kind = obj
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("object")
+            .trim();
+        let label = obj
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if let Some(n) = accept_painted_notice(id, kind, label) {
+            if !out.iter().any(|e: &PaintedNotice| e.id == n.id) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Merge painted fixtures into the soft scene; mark entities noticed.
+/// Returns how many interests were newly added.
+pub fn merge_painted_notices(
+    soft: &mut SoftSave,
+    loc: Location,
+    notices: &[PaintedNotice],
+) -> usize {
+    if notices.is_empty() {
+        return 0;
+    }
+    let sid = scene_id(loc).to_string();
+    if soft.scenes.get(&sid).is_none() {
+        soft.upsert_scene(SoftScene {
+            id: sid.clone(),
+            source: SoftSceneSource::Invented,
+            interests: Vec::new(),
+        });
+    }
+    let mut added = 0;
+    let mut to_touch: Vec<SoftInterest> = Vec::new();
+    {
+        let scene = soft.scenes.get_mut(&sid).expect("scene upserted");
+        for notice in notices.iter().take(MAX_NOTICED_PER_BEAT) {
+            if let Some(existing) = scene.interests.iter().find(|i| i.id == notice.id) {
+                to_touch.push(existing.clone());
+                continue;
+            }
+            let interest = SoftInterest {
+                id: notice.id.clone(),
+                kind: notice.kind,
+                label: notice.label.clone(),
+                r#ref: None,
+            };
+            scene.interests.push(interest.clone());
+            added += 1;
+            to_touch.push(interest);
+        }
+    }
+    for interest in &to_touch {
+        touch_entity(soft, &sid, interest, &["noticed"], &[]);
+    }
+    if added > 0 || !to_touch.is_empty() {
+        soft.mark_dirty();
+    }
+    added
+}
+
+/// Best Object interest mentioned in the player line (longest label/id hit wins).
+pub fn find_object_in_line<'a>(scene: &'a SoftScene, line: &str) -> Option<&'a SoftInterest> {
+    let lower = line.to_lowercase();
+    let mut best: Option<&SoftInterest> = None;
+    let mut best_len = 0usize;
+    for interest in &scene.interests {
+        if interest.kind != SoftInterestKind::Object {
+            continue;
+        }
+        let label = interest.label.to_lowercase();
+        let id_hit = interest.id.len() >= 3 && lower.contains(&interest.id);
+        let label_hit = label.len() >= 3 && (lower.contains(&label) || label_contains_phrase(&lower, &label));
+        // Also match a distinctive token from the label (e.g. "journal" in "leather journal").
+        let token_hit = label
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .any(|w| lower.contains(w));
+        if !(id_hit || label_hit || token_hit) {
+            continue;
+        }
+        let score = label.len().max(interest.id.len());
+        if score > best_len {
+            best_len = score;
+            best = Some(interest);
+        }
+    }
+    best.or_else(|| {
+        // Fallback: classic furniture words against seeded interests.
+        for word in ["stool", "chair", "table", "mug", "bar", "nightstand", "journal"] {
+            if lower.contains(word) {
+                if let Some(hit) = find_interest(scene, word) {
+                    if hit.kind == SoftInterestKind::Object {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+/// True when the line tries to pocket / keep a soft prop (no inventory grant).
+/// Bare "pick up" / "grab" are wield, not take.
+pub fn wants_take_soft_object(lower: &str) -> bool {
+    let t = lower.trim();
+    t.contains("pocket")
+        || t.contains("steal ")
+        || t.starts_with("take ")
+        || t.contains(" take ")
+        || t.contains("keep the")
+        || t.contains("keep it")
+        || t.contains("put it in")
+        || t.contains("stow ")
+        || t.contains("into my pack")
+        || t.contains("in my bag")
+        || t.contains("in my inventory")
+}
+
+/// Grab / pick up / wield a soft prop as a room weapon (not inventory).
+pub fn wants_wield_soft(lower: &str) -> bool {
+    let t = lower.trim();
+    t.contains("grab ")
+        || t.contains("grab the")
+        || t.contains("pick up")
+        || t.contains("wield ")
+        || t.contains("arm with")
+        || t.contains("arm myself with")
+        || (t.contains("swing the") && !t.contains("at "))
+        || (t.contains("use the")
+            && (t.contains("as a weapon") || t.contains("as weapon")))
+}
+
+/// Attack line that names a soft prop as the weapon.
+pub fn wants_attack_with_soft(lower: &str) -> bool {
+    (lower.contains("with the") || lower.contains("with a ") || lower.contains("using the"))
+        && (lower.contains("hit")
+            || lower.contains("attack")
+            || lower.contains("strike")
+            || lower.contains("smash")
+            || lower.contains("bash")
+            || lower.contains("fight")
+            || lower.contains("swing"))
+}
+
+/// Keyword classify soft label/id → improvised weapon (default blunt).
+pub fn classify_improvised(label: &str, id: &str) -> crate::weapons::Weapon {
+    use crate::weapons::Weapon;
+    let hay = format!("{} {}", label, id).to_lowercase();
+    const SHARP: &[&str] = &[
+        "glass", "shard", "razor", "nail", "spike", "broken bottle", "bottle glass",
+    ];
+    const REACH: &[&str] = &[
+        "broom", "pole", "stick", "staff", "poker", "spear", "rod", "mop", "cane",
+    ];
+    if SHARP.iter().any(|w| hay.contains(w)) {
+        return Weapon::ImprovisedSharp;
+    }
+    if REACH.iter().any(|w| hay.contains(w)) {
+        return Weapon::ImprovisedReach;
+    }
+    Weapon::ImprovisedBlunt
+}
+
+pub fn entity_is_broken(entity: &SoftEntity) -> bool {
+    entity.flags.iter().any(|f| f == "broken")
+}
+
+pub fn entity_uses(entity: &SoftEntity) -> Option<u32> {
+    entity.stats.get("uses").and_then(|v| {
+        v.as_u64()
+            .map(|n| n as u32)
+            .or_else(|| v.as_i64().map(|n| n.max(0) as u32))
+    })
+}
+
+/// True when this interest can be wielded (object, not broken).
+pub fn can_wield(soft: &SoftSave, scene_id: &str, interest: &SoftInterest) -> bool {
+    if interest.kind != SoftInterestKind::Object {
+        return false;
+    }
+    if let Some(entity) = soft.get_entity(scene_id, &interest.id) {
+        if entity_is_broken(entity) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ensure uses stat is set for this improvised weapon; return remaining uses.
+pub fn ensure_improvised_uses(
+    soft: &mut SoftSave,
+    scene_id: &str,
+    interest: &SoftInterest,
+    weapon: crate::weapons::Weapon,
+) -> u32 {
+    let max = weapon.improvised_max_uses().max(1);
+    if let Some(entity) = soft.get_entity(scene_id, &interest.id) {
+        if entity_is_broken(entity) {
+            return 0;
+        }
+        if let Some(u) = entity_uses(entity) {
+            return u;
+        }
+    }
+    touch_entity(
+        soft,
+        scene_id,
+        interest,
+        &["noticed"],
+        &[("uses", serde_yaml::Value::Number(max.into()))],
+    );
+    max
+}
+
+/// Spend one improvised use after an attack. Returns (uses_left, just_broke).
+pub fn spend_improvised_use(
+    soft: &mut SoftSave,
+    scene_id: &str,
+    interest: &SoftInterest,
+) -> (u32, bool) {
+    let current = soft
+        .get_entity(scene_id, &interest.id)
+        .and_then(entity_uses)
+        .unwrap_or(1);
+    let next = current.saturating_sub(1);
+    if next == 0 {
+        let mut entity = touch_entity(
+            soft,
+            scene_id,
+            interest,
+            &["broken", "noticed"],
+            &[("uses", serde_yaml::Value::Number(0.into()))],
+        );
+        entity.flags.retain(|f| f != "wielded");
+        soft.upsert_entity(entity);
+        if let Some(sc) = soft.scenes.get_mut(scene_id) {
+            if let Some(slot) = sc.interests.iter_mut().find(|i| i.id == interest.id) {
+                if !slot.label.contains("broken") {
+                    slot.label = format!("broken {}", slot.label);
+                }
+            }
+        }
+        soft.mark_dirty();
+        (0, true)
+    } else {
+        touch_entity(
+            soft,
+            scene_id,
+            interest,
+            &["noticed", "wielded"],
+            &[("uses", serde_yaml::Value::Number(next.into()))],
+        );
+        (next, false)
+    }
 }
 
 /// Create or update an entity after a lasting interaction.
@@ -497,6 +874,102 @@ mod tests {
     }
 
     #[test]
+    fn merge_painted_notices_adds_bindable_interests() {
+        let mut soft = SoftSave::default();
+        let notices = vec![
+            PaintedNotice {
+                id: "nightstand".into(),
+                kind: SoftInterestKind::Object,
+                label: "wooden nightstand".into(),
+            },
+            PaintedNotice {
+                id: "journal".into(),
+                kind: SoftInterestKind::Object,
+                label: "leather journal".into(),
+            },
+        ];
+        let added = merge_painted_notices(&mut soft, Location::Upstairs, &notices);
+        assert_eq!(added, 2);
+        let scene = soft.scenes.get("upstairs").expect("scene");
+        assert!(find_interest(scene, "journal").is_some());
+        assert!(find_object_in_line(scene, "open the journal").is_some());
+        let entity = soft.get_entity("upstairs", "journal").expect("entity");
+        assert!(entity.flags.iter().any(|f| f == "noticed"));
+        // Second paint is idempotent.
+        assert_eq!(
+            merge_painted_notices(&mut soft, Location::Upstairs, &notices),
+            0
+        );
+    }
+
+    #[test]
+    fn accept_painted_notice_rejects_leaks_and_quest_cast() {
+        assert!(accept_painted_notice("amulet", "object", "glowing amulet").is_none());
+        assert!(accept_painted_notice("sally", "creature", "a waitress").is_none());
+        assert!(accept_painted_notice("thug", "character", "a thug").is_none());
+        assert!(accept_painted_notice("journal", "object", "leather journal").is_some());
+    }
+
+    #[test]
+    fn break_scar_on_painted_object() {
+        let mut soft = SoftSave::default();
+        merge_painted_notices(
+            &mut soft,
+            Location::Upstairs,
+            &[PaintedNotice {
+                id: "nightstand".into(),
+                kind: SoftInterestKind::Object,
+                label: "wooden nightstand".into(),
+            }],
+        );
+        let scene = soft.scenes.get("upstairs").unwrap().clone();
+        let interest = find_object_in_line(&scene, "smash the nightstand")
+            .expect("match")
+            .clone();
+        let entity = touch_entity(
+            &mut soft,
+            "upstairs",
+            &interest,
+            &["broken", "noticed"],
+            &[],
+        );
+        assert!(entity.flags.iter().any(|f| f == "broken"));
+    }
+
+    #[test]
+    fn wants_take_soft_detects_pocket() {
+        assert!(wants_take_soft_object("take the journal"));
+        assert!(wants_take_soft_object("i pocket the journal"));
+        assert!(!wants_take_soft_object("look at the journal"));
+        assert!(!wants_take_soft_object("pick up the stool"));
+        assert!(wants_wield_soft("pick up the stool"));
+        assert!(wants_wield_soft("grab the stool"));
+    }
+
+    #[test]
+    fn classify_improvised_keywords() {
+        use crate::weapons::Weapon;
+        assert_eq!(
+            classify_improvised("wooden stool", "stool_near_hearth"),
+            Weapon::ImprovisedBlunt
+        );
+        assert_eq!(Weapon::ImprovisedBlunt.improvised_max_uses(), 2);
+        assert_eq!(
+            classify_improvised("shard of glass", "glass"),
+            Weapon::ImprovisedSharp
+        );
+        assert_eq!(Weapon::ImprovisedSharp.improvised_max_uses(), 1);
+        assert_eq!(
+            classify_improvised("hearth poker", "poker"),
+            Weapon::ImprovisedReach
+        );
+        assert_eq!(
+            classify_improvised("mysterious doodad", "x"),
+            Weapon::ImprovisedBlunt
+        );
+    }
+
+    #[test]
     fn disposition_grants_follow_pc() {
         let mut soft = SoftSave::default();
         let entity = SoftEntity {
@@ -515,5 +988,27 @@ mod tests {
         let e = soft.entities.values().find(|e| e.id == "kitty").unwrap();
         assert!(e.flags.iter().any(|f| f == "follow_pc"));
         assert!(!maybe_grant_follow(&mut soft, "kitty", "pc"));
+    }
+
+    #[test]
+    fn string_scene_ids_match_location_helpers() {
+        let mut soft = SoftSave::default();
+        soft.upsert_scene(SoftScene {
+            id: "Hall".into(),
+            source: SoftSceneSource::Canon,
+            interests: vec![SoftInterest {
+                id: "cat".into(),
+                kind: SoftInterestKind::Creature,
+                label: "cat".into(),
+                r#ref: None,
+            }],
+        });
+        assert_eq!(interests_in_scene(&soft, "Hall").len(), 1);
+        assert!(interests_in_scene(&soft, "Nowhere").is_empty());
+        assert_eq!(creature_interests_in(&soft, "Hall").len(), 1);
+        assert!(line_targets_soft_creature_in(&soft, "Hall", "pet the cat"));
+        assert!(!line_targets_soft_creature_in(&soft, "Nowhere", "pet the cat"));
+        // Tavern Location form is the same lookup through scene_id.
+        assert!(creature_interests_at(&soft, Location::MainHall).is_empty());
     }
 }

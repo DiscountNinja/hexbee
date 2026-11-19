@@ -1,13 +1,20 @@
+use std::sync::Arc;
+
 use hexbee_core::Config;
+use hexbee_mcp::McpBackend;
 use hexbee_provider::{LlmClient, LlmStatus};
 use hexbee_store::{Campaign, WorldFileKind};
 use tracing::{info, warn};
 
-use crate::commands::{commit_beat, handle_kernel_command, CommandResult, KernelCommand};
-use crate::gate::CapabilityGate;
+use crate::commands::{
+    apply_options_model, commit_beat, handle_kernel_command, options_status_text, BenchRequest,
+    CommandResult, KernelCommand,
+};
+use crate::gate::{CapabilityGate, LockRequest};
 use crate::hex::{HexModule, HexOutput};
 use crate::intent::{Intent, IntentKind};
 use crate::interpreter::{classify_line, shell_route, ShellRoute};
+use crate::invoke::{format_mcp_list, invoke_capability, mcp_call_request, InvokeResult};
 use crate::{KernelError, Result};
 
 pub struct TurnOutput {
@@ -18,6 +25,44 @@ pub struct TurnOutput {
     pub reset: bool,
     /// Clear the feed and wait for space before the next seat sees the board.
     pub fog_gate: bool,
+    /// CLI should run a live LLM cold/warm benchmark after this turn.
+    pub llm_bench: Option<BenchRequest>,
+}
+
+/// Result of a scenario-menu pick that the CLI should boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioBoot {
+    Continue,
+    New,
+    /// Scanned adventure pack (`id` matches a HexModule, e.g. `blackfall`).
+    Pack {
+        id: String,
+        path: std::path::PathBuf,
+        fresh: bool,
+    },
+}
+
+impl Default for TurnOutput {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            quit: false,
+            ended: false,
+            reset: false,
+            fog_gate: false,
+            llm_bench: None,
+        }
+    }
+}
+
+impl TurnOutput {
+    fn with_bench(req: BenchRequest) -> Self {
+        Self {
+            lines: vec!["⏱ Benchmark queued — timing cold spin-up and warm runs…".into()],
+            llm_bench: Some(req),
+            ..Self::default()
+        }
+    }
 }
 
 pub struct Kernel {
@@ -25,10 +70,14 @@ pub struct Kernel {
     pub campaign: Option<Campaign>,
     pub gate: Option<CapabilityGate>,
     pub hex: Option<Box<dyn HexModule>>,
+    /// Optional MCP backend (user-configured servers). Tool calls still go through the gate.
+    mcp: Option<Arc<dyn McpBackend>>,
     /// Last known LLM reachability (refreshed via [`Self::refresh_ai_status`]).
     ai_status: LlmStatus,
     /// Shell waiting for New / Continue / Load after Play RPG.
     awaiting_scenario_menu: bool,
+    /// Last scan of `adventures/` for the scenario menu.
+    scenario_adventures: Vec<hexbee_store::AdventureRef>,
     /// Operator feed: organ routing traces (🔧). Off until `debug`.
     debug_feed: bool,
 }
@@ -40,12 +89,23 @@ impl Kernel {
             campaign: None,
             gate: None,
             hex: None,
+            mcp: None,
             ai_status: LlmStatus::Offline {
                 detail: "not probed yet".into(),
             },
             awaiting_scenario_menu: false,
+            scenario_adventures: Vec::new(),
             debug_feed: false,
         }
+    }
+
+    /// Attach a program-owned MCP registry (or fake). Replaces any previous backend.
+    pub fn set_mcp(&mut self, mcp: Option<Arc<dyn McpBackend>>) {
+        self.mcp = mcp;
+    }
+
+    pub fn mcp(&self) -> Option<&dyn McpBackend> {
+        self.mcp.as_deref()
     }
 
     /// Drop organ traces unless the operator turned `debug` on.
@@ -64,32 +124,173 @@ impl Kernel {
         self.awaiting_scenario_menu
     }
 
-    pub fn scenario_menu_lines() -> Vec<String> {
-        vec![
-            "📜 RPG scenarios".into(),
-            "  1) Continue — resume the bundled tavern save".into(),
-            "  2) New — fresh Tavern".into(),
-            "  3) Load — type: load <campaign-path>".into(),
-            "  4) Options — type: options".into(),
-            "Reply with continue, new, 1–4, or play tavern.".into(),
-        ]
+    /// Refresh `adventures/` scan used by the scenario menu.
+    pub fn refresh_scenario_adventures(&mut self) {
+        self.refresh_scenario_adventures_from(hexbee_store::default_adventures_dir());
     }
 
-    /// CLI helper after a menu pick: `"continue" | "new" | None`.
-    pub fn consume_scenario_boot(&mut self, lower: &str) -> Option<&'static str> {
+    /// Scan a specific adventures directory (tests / custom roots).
+    pub fn refresh_scenario_adventures_from(&mut self, dir: impl AsRef<std::path::Path>) {
+        self.scenario_adventures = hexbee_store::discover_adventures(dir);
+    }
+
+    pub fn scenario_adventures(&self) -> &[hexbee_store::AdventureRef] {
+        &self.scenario_adventures
+    }
+
+    /// Build RPG scenario menu (bundled tavern + scanned packs).
+    pub fn scenario_menu_lines(&mut self) -> Vec<String> {
+        self.refresh_scenario_adventures();
+        self.scenario_menu_lines_cached()
+    }
+
+    /// Format the menu from the last scan (no directory refresh).
+    pub fn scenario_menu_lines_cached(&self) -> Vec<String> {
+        let mut lines = vec![
+            "📜 RPG scenarios".into(),
+            "  1) Continue — resume the bundled tavern save".into(),
+            "  2) New — fresh Tavern (playable)".into(),
+        ];
+        let mut n = 3usize;
+        for adv in &self.scenario_adventures {
+            if adv.id == "tavern" {
+                continue;
+            }
+            let tag = if Self::pack_is_playable(&adv.id) {
+                "playable"
+            } else {
+                "listed (not playable yet)"
+            };
+            lines.push(format!("  {n}) {} [{}] — {tag}", adv.name, adv.id));
+            n += 1;
+        }
+        lines.push(format!("  {n}) Load — type: load <campaign-path>"));
+        n += 1;
+        lines.push(format!("  {n}) Options — type: options"));
+        lines.push(
+            "Reply with continue, new, a number, play tavern, play blackfall, or load <path>."
+                .into(),
+        );
+        lines.push(
+            "Template: copy adventures/_blank (folders starting with _ are skipped)."
+                .into(),
+        );
+        lines
+    }
+
+    fn pack_is_playable(id: &str) -> bool {
+        matches!(id, "blackfall")
+    }
+
+    /// Scanned packs after Continue/New (excludes bundled `tavern` id).
+    fn listed_scenario_adventures(&self) -> Vec<&hexbee_store::AdventureRef> {
+        self.scenario_adventures
+            .iter()
+            .filter(|a| a.id != "tavern")
+            .collect()
+    }
+
+    fn scenario_load_index(&self) -> usize {
+        3 + self.listed_scenario_adventures().len()
+    }
+
+    fn scenario_options_index(&self) -> usize {
+        self.scenario_load_index() + 1
+    }
+
+    /// Pack intro prose from the active campaign (empty if none).
+    pub fn campaign_intro(&self) -> String {
+        self.campaign
+            .as_ref()
+            .map(|c| c.intro_md.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Briefing for New-game paging (hex fallback when pack file empty).
+    pub fn session_intro_prose(&self) -> String {
+        self.hex
+            .as_ref()
+            .map(|h| h.intro_prose())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.campaign_intro())
+    }
+
+    pub fn mark_intro_shown(&mut self) {
+        if let Some(hex) = self.hex.as_mut() {
+            hex.mark_intro_shown();
+        }
+    }
+
+    /// Pack victory outro when the hex ended in victory.
+    pub fn campaign_victory_outro(&self) -> Option<String> {
+        let ended_victory = self
+            .hex
+            .as_ref()
+            .is_some_and(|h| h.is_over() && h.victory_ended());
+        if !ended_victory {
+            return None;
+        }
+        let from_pack = self
+            .campaign
+            .as_ref()
+            .map(|c| c.outro_md.trim().to_string())
+            .filter(|s| !s.is_empty());
+        from_pack.or_else(|| {
+            self.hex
+                .as_ref()
+                .map(|h| h.victory_outro_text())
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    /// CLI helper after a menu pick that starts a hex.
+    /// Listed-but-unplayable numbers stay for [`Self::resolve_scenario_menu`].
+    pub fn consume_scenario_boot(&mut self, lower: &str) -> Option<ScenarioBoot> {
         if !self.awaiting_scenario_menu {
             return None;
         }
-        match lower.trim() {
+        let choice = lower.trim();
+        match choice {
             "1" | "continue" | "c" => {
                 self.awaiting_scenario_menu = false;
-                Some("continue")
+                Some(ScenarioBoot::Continue)
             }
-            "2" | "new" | "n" | "new tavern" => {
+            "2" | "new" | "n" | "new tavern" | "play tavern" => {
                 self.awaiting_scenario_menu = false;
-                Some("new")
+                Some(ScenarioBoot::New)
             }
-            _ => None,
+            "play blackfall" | "new blackfall" | "blackfall" => {
+                self.refresh_scenario_adventures();
+                if let Some(adv) = self.scenario_adventures.iter().find(|a| a.id == "blackfall")
+                {
+                    let path = adv.path.clone();
+                    self.awaiting_scenario_menu = false;
+                    return Some(ScenarioBoot::Pack {
+                        id: "blackfall".into(),
+                        path,
+                        fresh: true,
+                    });
+                }
+                None
+            }
+            _ => {
+                if let Ok(n) = choice.parse::<usize>() {
+                    let listed = self.listed_scenario_adventures();
+                    if n >= 3 && n < 3 + listed.len() {
+                        let adv = listed[n - 3];
+                        if Self::pack_is_playable(&adv.id) {
+                            let boot = ScenarioBoot::Pack {
+                                id: adv.id.clone(),
+                                path: adv.path.clone(),
+                                fresh: true,
+                            };
+                            self.awaiting_scenario_menu = false;
+                            return Some(boot);
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -120,6 +321,17 @@ impl Kernel {
     /// Framed board title: `base` plus ` <ai offline>` when the model is unreachable.
     pub fn board_title(&self, base: &str) -> String {
         format!("{base}{}", self.ai_status.title_suffix())
+    }
+
+    /// Framed play title: pack display name when a campaign is loaded, else `base`.
+    pub fn play_board_title(&self, base: &str) -> String {
+        let name = self
+            .campaign
+            .as_ref()
+            .map(|c| c.config.name.trim())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(base);
+        self.board_title(name)
     }
 
     /// Pass through `llm` only while the last probe reported online.
@@ -168,6 +380,7 @@ impl Kernel {
                 ended: false,
                 reset: false,
             fog_gate: false,
+            llm_bench: None,
         });
         }
 
@@ -201,23 +414,37 @@ impl Kernel {
                 ShellRoute::ScenarioMenu => {
                     self.awaiting_scenario_menu = true;
                     return Ok(TurnOutput {
-                        lines: Self::scenario_menu_lines(),
+                        lines: self.scenario_menu_lines(),
                         quit: false,
                         ended: false,
                         reset: false,
                         fog_gate: false,
+                        llm_bench: None,
                     });
                 }
-                ShellRoute::PlayHex(_) => {
+                ShellRoute::PlayHex(id) => {
                     self.awaiting_scenario_menu = false;
+                    if id == "tavern" || id == "cards" || Self::pack_is_playable(&id) {
+                        return Ok(TurnOutput {
+                            lines: vec![format!(
+                                "🎮 Starting `{id}` — CLI bootstraps the hex module."
+                            )],
+                            quit: false,
+                            ended: false,
+                            reset: false,
+                            fog_gate: false,
+                            llm_bench: None,
+                        });
+                    }
                     return Ok(TurnOutput {
-                        lines: vec![
-                            "🎮 Starting tavern hex — use `play tavern` handler in CLI.".into(),
-                        ],
+                        lines: vec![format!(
+                            "📋 `{id}` is listed but not playable yet — playable ids: tavern, cards, blackfall."
+                        )],
                         quit: false,
                         ended: false,
                         reset: false,
                         fog_gate: false,
+                        llm_bench: None,
                     });
                 }
                 ShellRoute::LoadCampaign(path) => {
@@ -228,6 +455,7 @@ impl Kernel {
                         ended: false,
                         reset: false,
                         fog_gate: false,
+                        llm_bench: None,
                     });
                 }
                 ShellRoute::KernelCommand(intent) => {
@@ -243,6 +471,7 @@ impl Kernel {
                         ended: false,
                         reset: false,
                         fog_gate: false,
+                        llm_bench: None,
                     });
                 }
             }
@@ -256,11 +485,15 @@ impl Kernel {
             ended: false,
             reset: false,
             fog_gate: false,
+            llm_bench: None,
         })
     }
 
     fn resolve_scenario_menu(&mut self, lower: &str) -> Result<TurnOutput> {
+        // Menu open already scanned; keep that list so picks match the painted numbers.
         let choice = lower.trim();
+        let load_n = self.scenario_load_index();
+        let options_n = self.scenario_options_index();
         match choice {
             "1" | "continue" | "c" => {
                 self.awaiting_scenario_menu = false;
@@ -273,6 +506,7 @@ impl Kernel {
                     ended: false,
                     reset: false,
                     fog_gate: false,
+                    llm_bench: None,
                 })
             }
             "2" | "new" | "n" | "new tavern" => {
@@ -285,18 +519,18 @@ impl Kernel {
                     ended: false,
                     reset: false,
                     fog_gate: false,
+                    llm_bench: None,
                 })
             }
-            "3" | "load" => {
-                Ok(TurnOutput {
-                    lines: vec!["Type: load <campaign-path>".into()],
-                    quit: false,
-                    ended: false,
-                    reset: false,
-                    fog_gate: false,
-                })
-            }
-            "4" | "options" => {
+            "load" => Ok(TurnOutput {
+                lines: vec!["Type: load <campaign-path>".into()],
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+                llm_bench: None,
+            }),
+            "options" => {
                 self.awaiting_scenario_menu = false;
                 self.run_command(&Intent::command("options", "operator"), None)
             }
@@ -308,28 +542,94 @@ impl Kernel {
                     ended: false,
                     reset: false,
                     fog_gate: false,
+                    llm_bench: None,
                 })
             }
-            _ if shell_route(choice, choice).is_some() => {
-                self.awaiting_scenario_menu = false;
-                self.run_shell_turn(choice, None)
+            _ => {
+                if let Ok(n) = choice.parse::<usize>() {
+                    let listed = self.listed_scenario_adventures();
+                    if n >= 3 && n < 3 + listed.len() {
+                        let name = listed[n - 3].name.clone();
+                        let id = listed[n - 3].id.clone();
+                        self.awaiting_scenario_menu = false;
+                        if Self::pack_is_playable(&id) {
+                            return Ok(TurnOutput {
+                                lines: vec![format!(
+                                    "🆕 {name} — CLI should start `{id}`."
+                                )],
+                                quit: false,
+                                ended: false,
+                                reset: false,
+                                fog_gate: false,
+                                llm_bench: None,
+                            });
+                        }
+                        return Ok(TurnOutput {
+                            lines: vec![format!(
+                                "📋 {name} [{id}] is listed but not playable yet — playable packs: tavern, blackfall."
+                            )],
+                            quit: false,
+                            ended: false,
+                            reset: false,
+                            fog_gate: false,
+                            llm_bench: None,
+                        });
+                    }
+                    if n == load_n {
+                        return Ok(TurnOutput {
+                            lines: vec!["Type: load <campaign-path>".into()],
+                            quit: false,
+                            ended: false,
+                            reset: false,
+                            fog_gate: false,
+                            llm_bench: None,
+                        });
+                    }
+                    if n == options_n {
+                        self.awaiting_scenario_menu = false;
+                        return self.run_command(&Intent::command("options", "operator"), None);
+                    }
+                }
+                if shell_route(choice, choice).is_some() {
+                    self.awaiting_scenario_menu = false;
+                    return self.run_shell_turn(choice, None);
+                }
+                Ok(TurnOutput {
+                    lines: {
+                        let mut v = vec!["❓ Pick continue, new, load, or options.".into()];
+                        v.extend(self.scenario_menu_lines_cached());
+                        v
+                    },
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                    llm_bench: None,
+                })
             }
-            _ => Ok(TurnOutput {
-                lines: {
-                    let mut v = vec!["❓ Pick continue, new, load, or options.".into()];
-                    v.extend(Self::scenario_menu_lines());
-                    v
-                },
-                quit: false,
-                ended: false,
-                reset: false,
-                fog_gate: false,
-            }),
         }
     }
 
     fn run_command(&mut self, intent: &Intent, llm: Option<&dyn LlmClient>) -> Result<TurnOutput> {
         let cmd = KernelCommand::parse(&intent.raw);
+        if matches!(cmd, KernelCommand::McpList) {
+            return Ok(TurnOutput {
+                lines: vec![format_mcp_list(self.mcp())],
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+                llm_bench: None,
+            });
+        }
+        if let KernelCommand::McpCall {
+            server,
+            tool,
+            args_json,
+        } = &cmd
+        {
+            return Ok(self.run_mcp_call(server, tool, args_json));
+        }
         if matches!(cmd, KernelCommand::Debug) {
             self.debug_feed = !self.debug_feed;
             let line = if self.debug_feed {
@@ -343,7 +643,11 @@ impl Kernel {
                 ended: false,
                 reset: false,
                 fog_gate: false,
+                llm_bench: None,
             });
+        }
+        if let KernelCommand::Benchmark(req) = cmd {
+            return Ok(TurnOutput::with_bench(req));
         }
         if matches!(cmd, KernelCommand::Next) && self.hex.is_some() && self.campaign.is_some() {
             if let Some(out) = self.try_pass_seat(intent, llm)? {
@@ -357,8 +661,9 @@ impl Kernel {
                     quit: true,
                     ended: false,
                     reset: false,
-            fog_gate: false,
-        });
+                    fog_gate: false,
+                    llm_bench: None,
+                });
             }
             if matches!(cmd, KernelCommand::Help) {
                 return Ok(TurnOutput {
@@ -366,33 +671,60 @@ impl Kernel {
                     quit: false,
                     ended: false,
                     reset: false,
-            fog_gate: false,
-        });
+                    fog_gate: false,
+                    llm_bench: None,
+                });
+            }
+            if matches!(cmd, KernelCommand::Options) {
+                return Ok(TurnOutput {
+                    lines: vec![options_status_text(&self.config, None, None, None)],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                    llm_bench: None,
+                });
+            }
+            if let KernelCommand::OptionsModel { role, tag } = cmd {
+                let msg = match apply_options_model(&mut self.config, role, &tag) {
+                    CommandResult::Message(m) => m,
+                    _ => "Model updated.".into(),
+                };
+                return Ok(TurnOutput {
+                    lines: vec![msg],
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                    llm_bench: None,
+                });
             }
             if matches!(cmd, KernelCommand::Reset) {
                 // No loaded session — CLI should wipe the bundled campaign.
                 return Ok(TurnOutput {
-                    lines: vec!["🔄 No active session — reset the bundled campaign from the shell.".into()],
+                    lines: vec![
+                        "🔄 No active session — reset the bundled campaign from the shell.".into(),
+                    ],
                     quit: false,
                     ended: false,
-            reset: true,
-            fog_gate: false,
-        });
+                    reset: true,
+                    fog_gate: false,
+                    llm_bench: None,
+                });
             }
             return Ok(TurnOutput {
                 lines: vec!["No active campaign.".into()],
                 quit: false,
                 ended: false,
                 reset: false,
-            fog_gate: false,
-        });
+                fog_gate: false,
+                llm_bench: None,
+            });
         };
 
-        let gate = self
-            .gate
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| CapabilityGate::new(campaign.config.clone()));
+        if self.gate.is_none() {
+            self.gate = Some(CapabilityGate::new(campaign.config.clone()));
+        }
 
         if matches!(cmd, KernelCommand::Dict) {
             if let Some(hex) = self.hex.as_ref() {
@@ -402,28 +734,58 @@ impl Kernel {
                         quit: false,
                         ended: false,
                         reset: false,
-            fog_gate: false,
-        });
+                        fog_gate: false,
+                        llm_bench: None,
+                    });
                 }
             }
         }
 
-        let result = handle_kernel_command(cmd, campaign, &gate, &self.config);
+        if let KernelCommand::ViewCard(ref subject) = cmd {
+            if let Some(hex) = self.hex.as_ref() {
+                if let Some(dump) = hex.operator_view_card(subject) {
+                    return Ok(TurnOutput {
+                        lines: vec![dump],
+                        quit: false,
+                        ended: false,
+                        reset: false,
+                        fog_gate: false,
+                        llm_bench: None,
+                    });
+                }
+            }
+        }
+
+        let gate = self.gate.as_mut().expect("gate set above");
+        let result = handle_kernel_command(cmd, campaign, gate, &mut self.config);
         match result {
             CommandResult::Message(msg) => Ok(TurnOutput {
                 lines: vec![msg],
                 quit: false,
                 ended: false,
                 reset: false,
-            fog_gate: false,
-        }),
+                fog_gate: false,
+                llm_bench: None,
+            }),
+            CommandResult::ApprovedLock(req) => {
+                let lines = self.execute_approved_lock(req);
+                Ok(TurnOutput {
+                    lines,
+                    quit: false,
+                    ended: false,
+                    reset: false,
+                    fog_gate: false,
+                    llm_bench: None,
+                })
+            }
             CommandResult::Save => Ok(TurnOutput {
                 lines: vec!["💾 Campaign saved.".into()],
                 quit: false,
                 ended: false,
                 reset: false,
-            fog_gate: false,
-        }),
+                fog_gate: false,
+                llm_bench: None,
+            }),
             CommandResult::Quit => {
                 if campaign.dirty {
                     if let Err(e) = campaign.save() {
@@ -435,8 +797,9 @@ impl Kernel {
                     quit: true,
                     ended: false,
                     reset: false,
-            fog_gate: false,
-        })
+                    fog_gate: false,
+                    llm_bench: None,
+                })
             }
             CommandResult::Reset => {
                 if let Some(campaign) = self.campaign.as_ref() {
@@ -450,17 +813,19 @@ impl Kernel {
                     ],
                     quit: false,
                     ended: false,
-            reset: true,
-            fog_gate: false,
-        })
+                    reset: true,
+                    fog_gate: false,
+                    llm_bench: None,
+                })
             }
             CommandResult::NoOp => Ok(TurnOutput {
                 lines: vec![],
                 quit: false,
                 ended: false,
                 reset: false,
-            fog_gate: false,
-        }),
+                fog_gate: false,
+                llm_bench: None,
+            }),
         }
     }
 
@@ -526,6 +891,7 @@ impl Kernel {
             ended,
             reset: false,
             fog_gate: output.fog_gate,
+            llm_bench: None,
         }))
     }
 
@@ -593,6 +959,7 @@ impl Kernel {
             ended,
             reset: false,
             fog_gate: output.fog_gate,
+            llm_bench: None,
         })
     }
 
@@ -614,6 +981,13 @@ impl Kernel {
         match (&self.hex, &self.campaign) {
             (Some(hex), Some(campaign)) => hex.status_footer(campaign),
             _ => String::new(),
+        }
+    }
+
+    /// Live beat sink for combat (Director + Narrator); clears with `None`.
+    pub fn set_beat_hook(&mut self, hook: Option<Box<dyn FnMut(&[String], &str) + Send>>) {
+        if let Some(hex) = self.hex.as_mut() {
+            hex.set_beat_hook(hook);
         }
     }
 
@@ -750,6 +1124,125 @@ impl Kernel {
         Ok(())
     }
 
+    pub fn look_is_blank(&self) -> bool {
+        self.hex.as_ref().map(|h| h.look_is_blank()).unwrap_or(false)
+    }
+
+    pub fn apply_player_look(&mut self, look: &str) -> Result<()> {
+        let trimmed = look.trim();
+        if trimmed.is_empty() {
+            return Err(KernelError::Validation(
+                "description cannot be empty".into(),
+            ));
+        }
+        if let Some(hex) = self.hex.as_mut() {
+            hex.set_player_look(trimmed);
+        }
+        if let Some(campaign) = self.campaign.as_mut() {
+            campaign.dirty = true;
+        }
+        self.save_if_dirty();
+        Ok(())
+    }
+
+    pub fn death_recap_lines(&mut self, llm: Option<&dyn LlmClient>) -> Vec<String> {
+        match self.hex.as_mut() {
+            Some(hex) => hex.death_recap_lines(llm),
+            None => Vec::new(),
+        }
+    }
+
+    fn run_mcp_call(&mut self, server: &str, tool: &str, args_json: &str) -> TurnOutput {
+        if server.is_empty() || tool.is_empty() {
+            return TurnOutput {
+                lines: vec![
+                    "Usage: mcp call <server> <tool> [json-object-args]".into(),
+                ],
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+                llm_bench: None,
+            };
+        }
+        let arguments = if args_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(args_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    return TurnOutput {
+                        lines: vec![format!("Invalid JSON args: {e}")],
+                        quit: false,
+                        ended: false,
+                        reset: false,
+                        fog_gate: false,
+                        llm_bench: None,
+                    };
+                }
+            }
+        };
+        let Some(campaign) = self.campaign.as_ref() else {
+            return TurnOutput {
+                lines: vec![
+                    "MCP call needs an active campaign (grants come from hex.toml).".into(),
+                ],
+                quit: false,
+                ended: false,
+                reset: false,
+                fog_gate: false,
+                llm_bench: None,
+            };
+        };
+        if self.gate.is_none() {
+            self.gate = Some(CapabilityGate::new(campaign.config.clone()));
+        }
+        let (capability, payload) = mcp_call_request(server, tool, arguments);
+        let mcp = self.mcp.clone();
+        let gate = self.gate.as_mut().expect("gate set");
+        let result = invoke_capability(gate, mcp.as_deref(), &capability, payload);
+        let lines = match result {
+            InvokeResult::Allowed(v) => {
+                vec![format!("MCP `{server}/{tool}` ok: {v}")]
+            }
+            InvokeResult::Denied(reason) => {
+                vec![format!("MCP denied: {reason}")]
+            }
+            InvokeResult::Locked { id, payload } => {
+                vec![format!(
+                    "🔒 Lock `{id}` queued for `{capability}`.\nPayload: {payload}\nApprove with: approve {id}"
+                )]
+            }
+        };
+        TurnOutput {
+            lines,
+            quit: false,
+            ended: false,
+            reset: false,
+            fog_gate: false,
+            llm_bench: None,
+        }
+    }
+
+    /// Run side effects for an approved lock (MCP tool calls when capability matches).
+    fn execute_approved_lock(&self, req: LockRequest) -> Vec<String> {
+        let summary = format!(
+            "✅ Approved `{}` — {} {}",
+            req.id, req.capability, req.payload
+        );
+        if crate::invoke::is_mcp_capability(&req.capability) {
+            match crate::invoke::execute_mcp_lock(self.mcp.as_deref(), &req) {
+                Ok(body) => vec![summary, body],
+                Err(e) => vec![summary, format!("MCP call failed: {e}")],
+            }
+        } else {
+            vec![
+                summary,
+                "No executor for this capability yet (acknowledged only).".into(),
+            ]
+        }
+    }
+
     /// Apply a finished character build (abilities + skills) to sheet + hex.
     pub fn apply_character_build(&mut self, build_json: serde_json::Value) -> Result<()> {
         if let Some(campaign) = self.campaign.as_mut() {
@@ -830,6 +1323,86 @@ mod tests {
         assert!(lines.iter().all(|l| !l.starts_with('🔧')));
         assert!(lines.iter().any(|l| l.starts_with('❓')));
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn scenario_menu_lists_discovered_pack() {
+        let root = std::env::temp_dir().join(format!(
+            "hexbee-menu-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("_blank")).unwrap();
+        std::fs::write(
+            root.join("_blank").join("hex.toml"),
+            r#"id = "blank"
+name = "Blank"
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+        let pack = root.join("moon_run");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("hex.toml"),
+            r#"id = "moon_run"
+name = "Moon Run"
+version = "0.2.0"
+"#,
+        )
+        .unwrap();
+        let bf = root.join("blackfall_pack");
+        std::fs::create_dir_all(&bf).unwrap();
+        std::fs::write(
+            bf.join("hex.toml"),
+            r#"id = "blackfall"
+name = "The Blackfall Citadel"
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+
+        let mut k = Kernel::new(Config::default());
+        k.refresh_scenario_adventures_from(&root);
+        let lines = k.scenario_menu_lines_cached();
+        let joined = lines.join("\n");
+        assert!(joined.contains("Moon Run"), "{joined}");
+        assert!(joined.contains("not playable yet"), "{joined}");
+        assert!(joined.contains("Blackfall"), "{joined}");
+        assert!(joined.contains("playable"), "{joined}");
+        assert!(!joined.contains("Blank]"), "{joined}");
+
+        let listed = k.listed_scenario_adventures();
+        let bf_idx = listed
+            .iter()
+            .position(|a| a.id == "blackfall")
+            .expect("blackfall listed")
+            + 3;
+        let moon_idx = listed
+            .iter()
+            .position(|a| a.id == "moon_run")
+            .expect("moon listed")
+            + 3;
+
+        k.awaiting_scenario_menu = true;
+        let boot = k.consume_scenario_boot(&bf_idx.to_string());
+        match &boot {
+            Some(ScenarioBoot::Pack { id, fresh: true, .. }) if id == "blackfall" => {}
+            other => panic!("expected blackfall pack boot, got {other:?}"),
+        }
+
+        k.awaiting_scenario_menu = true;
+        k.refresh_scenario_adventures_from(&root);
+        let refused = k.resolve_scenario_menu(&moon_idx.to_string()).expect("moon");
+        assert!(
+            refused
+                .lines
+                .iter()
+                .any(|l| l.contains("Moon Run") && l.contains("not playable")),
+            "{:?}",
+            refused.lines
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

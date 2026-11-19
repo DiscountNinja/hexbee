@@ -1,0 +1,14 @@
+# Place in The Blackfall Citadel.
+id: Living
+name: Royal Living Room
+description: A fancy private room for entertaining guests
+exits:
+  - Study
+  - Bedroom
+props:
+  - Fancy Furnature
+  - Fancy Ottomans
+  - Candelabra
+main: null
+occupants: []
+flags: {}

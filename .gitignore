@@ -5,3 +5,5 @@
 .cursor/
 *.swp
 logs/
+adventures/**/saves/**
+!**/.gitkeep

@@ -148,12 +148,23 @@ impl Dispositions {
     }
 }
 
+/// Cached Narrator arrival prose for one room (keyed by director-owned room state).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedArrivalPaint {
+    /// Hash of room state when this line was painted.
+    pub key: u64,
+    /// Final feed line (may already include the narrator prefix).
+    pub line: String,
+}
+
 /// Session soft tree loaded from `saves/<session>/`.
 #[derive(Debug, Clone, Default)]
 pub struct SoftSave {
     pub scenes: HashMap<String, SoftScene>,
     pub entities: HashMap<String, SoftEntity>,
     pub dispositions: Dispositions,
+    /// scene id → last arrival paint (reuse when key still matches).
+    pub paint_cache: HashMap<String, CachedArrivalPaint>,
     dirty: bool,
 }
 
@@ -205,6 +216,10 @@ impl SoftSave {
         if disp_path.exists() {
             soft.dispositions = serde_yaml::from_str(&fs::read_to_string(disp_path)?)?;
         }
+        let paint_path = save_root.join("paint_cache.yaml");
+        if paint_path.exists() {
+            soft.paint_cache = serde_yaml::from_str(&fs::read_to_string(paint_path)?)?;
+        }
         soft.dirty = false;
         Ok(soft)
     }
@@ -226,8 +241,29 @@ impl SoftSave {
             write_yaml(&path, entity)?;
         }
         write_yaml(&save_root.join("dispositions.yaml"), &self.dispositions)?;
+        write_yaml(&save_root.join("paint_cache.yaml"), &self.paint_cache)?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Store or replace arrival paint for a scene id.
+    pub fn put_arrival_paint(&mut self, scene_id: impl Into<String>, key: u64, line: impl Into<String>) {
+        let line = line.into();
+        if line.trim().is_empty() {
+            return;
+        }
+        self.paint_cache.insert(
+            scene_id.into(),
+            CachedArrivalPaint {
+                key,
+                line,
+            },
+        );
+        self.dirty = true;
+    }
+
+    pub fn arrival_paint(&self, scene_id: &str) -> Option<&CachedArrivalPaint> {
+        self.paint_cache.get(scene_id)
     }
 
     pub fn upsert_scene(&mut self, scene: SoftScene) {
@@ -353,5 +389,23 @@ mod tests {
         assert_eq!(d.party_score("kitty"), 1);
         d.apply_delta("kitty", "pc", 20, "overflow", &seats);
         assert_eq!(d.score_toward("kitty", "pc"), 5);
+    }
+
+    #[test]
+    fn paint_cache_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "hexbee-paint-cache-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut soft = SoftSave::default();
+        soft.put_arrival_paint("main_hall", 42, "🪶 Smoke hangs over the bar.");
+        soft.save(&dir).unwrap();
+        let loaded = SoftSave::load(&dir).unwrap();
+        let hit = loaded.arrival_paint("main_hall").expect("cached");
+        assert_eq!(hit.key, 42);
+        assert!(hit.line.contains("Smoke"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

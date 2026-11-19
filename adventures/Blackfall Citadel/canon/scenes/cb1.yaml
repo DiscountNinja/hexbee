@@ -1,0 +1,23 @@
+# Place in The Blackfall Citadel.
+id: CB1
+name: Cell Block
+alias: CellBlock
+description: Empty Cell Blocks, looks like the occupants have been cleared out.
+exits:
+  - CB2
+  - S
+props:
+  - Rusty chains
+  - Rusty Iron Bars
+  - Torches
+  - Empty Cells
+  - name: Iron chest
+    lock:
+      key: dungeon key
+      lockpick_dc: 14
+    contains:
+      - oversized clothes
+      - sandals (far too large)
+main: null
+occupants: []
+flags: {}

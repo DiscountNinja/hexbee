@@ -11,9 +11,7 @@ impl ActorOrgan {
     pub async fn speak(llm: Option<&dyn LlmClient>, req: &DialogueRequest) -> DialogueResponse {
         match llm {
             Some(client) => generate_npc_line(client, req).await,
-            None => DialogueResponse {
-                line: String::new(),
-            },
+            None => DialogueResponse::just_line(String::new()),
         }
     }
 }

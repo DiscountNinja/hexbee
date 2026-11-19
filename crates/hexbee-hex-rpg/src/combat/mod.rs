@@ -28,9 +28,9 @@ pub use armor::ArmorPiece;
 pub use body::{BodyPlan, CreatureSize};
 pub use cast::{apply_redress, classify_cast, CastDraft};
 pub use charges::InventoryCharges;
-pub use distance::{DistanceBand, MeleeRangeType, SceneDistances};
+pub use distance::{DistanceBand, SceneDistances};
 pub use gear::{GearCatalog, SkillKey, SpellSchool};
-pub use infection::{DiseaseSheet, DiseaseTrack};
+pub use infection::DiseaseSheet;
 pub use initiative::{CombatPhase, InitiativeState};
 pub use injury::InjurySheet;
 pub use log::{CombatEvent, RoundLog};
@@ -42,8 +42,8 @@ pub use pipeline::{
 pub use proficiency::ProficiencyRank;
 pub use resources::{ResourceConfig, ResourceSheet};
 pub use schools::{
-    passage_blocked, resolve_alteration, resolve_conjuration, resolve_healing, resolve_illusion,
-    resolve_ward, tick_hazards, tick_school_effects, SceneHazard, SchoolEffect, SkillRanks,
+    resolve_alteration, resolve_conjuration, resolve_healing, resolve_illusion, resolve_ward,
+    tick_hazards, tick_school_effects, SceneHazard, SchoolEffect, SkillRanks,
 };
 
 use rand::Rng;
@@ -79,6 +79,9 @@ impl Combatant {
             armor: vec![ArmorPiece::clothing()],
             injuries: InjurySheet::default(),
             is_player,
+            reach_override: None,
+            prefer_mechanism: None,
+            ranged_override: None,
         };
         Self {
             name,
@@ -94,9 +97,18 @@ impl Combatant {
     }
 
     fn sync_hp(&mut self) {
+        self.sync_hp_public();
+    }
+
+    pub fn sync_hp_public(&mut self) {
         self.hp = vitality_hp(&self.fighter.injuries);
-        if self.fighter.injuries.is_dead() {
-            self.hp = 0;
+        if self.fighter.injuries.is_dead() || self.fighter.injuries.unconscious {
+            // Unconscious still mirrors low vitality; dead is zero.
+            if self.fighter.injuries.is_dead() {
+                self.hp = 0;
+            } else {
+                self.hp = self.hp.min(1);
+            }
         }
     }
 }

@@ -1,8 +1,10 @@
 id: pc
-name: You
-level: 6
-xp: 252
-xp_into_level: 71
+name: Julius
+sex: male
+look: a scarred dwarf with a crooked grin
+level: 8
+xp: 398
+xp_into_level: 8
 build:
   abilities:
     str: 10
@@ -12,21 +14,24 @@ build:
     wis: 14
     cha: 15
   skills:
-  - persuasion
+  - intimidation
   - deception
+  - perception
   - insight
-  - performance
   proficiency_bonus: 2
   preset: face
 skill_ranks:
   schools: {}
   weapons:
-    knife: expert
+    knife: master
+    srd:intimidation: adept
   trap: untrained
 skill_progress:
-  srd:persuasion: 1
-  srd:intimidation: 6
-  weapon:knife: 59
+  srd:intimidation: 2
+  srd:persuasion: 6
+  srd:insight: 2
+  weapon:improvised_blunt: 1
+  weapon:knife: 5
 specialties: []
 injuries:
   injuries:
@@ -51,6 +56,6 @@ gear_charges:
   skill_slot_cap: 0
   mana: 0
 inventory: []
-pending_asi: 5
+pending_asi: 7
 dual_wield_proficient: false
 mounted: false

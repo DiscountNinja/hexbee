@@ -1,0 +1,31 @@
+[package]
+name = "hexbee-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "HexBee control-plane daemon: SQLite, scheduler, dispatcher, result channel, LLM gateway, workers"
+
+[dependencies]
+hexbee-core = { workspace = true }
+hexbee-provider = { workspace = true }
+hexbee-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal"] }
+tracing = { workspace = true }
+toml = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+base64 = "0.22"
+bytes = "1"
+dirs = "5"
+reqwest = { workspace = true, features = ["multipart"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -8,6 +8,7 @@ use tracing::{debug, info};
 
 use crate::actor::ActorSheet;
 use crate::config::HexConfig;
+use crate::discover::load_pack_prose;
 use crate::goals::GoalsDoc;
 use crate::patch::{path_matches_pattern, StorePatch};
 use crate::scene::SceneDef;
@@ -85,6 +86,10 @@ pub struct Campaign {
     /// Canon world prose (`world.md` or legacy yaml body).
     pub world_md: String,
     pub world_kind: WorldFileKind,
+    /// New-game briefing from pack `intro.md` (empty if missing).
+    pub intro_md: String,
+    /// Victory ending from pack `outro.md` (empty if missing).
+    pub outro_md: String,
     pub goals: GoalsDoc,
     pub scenes: HashMap<String, SceneDef>,
     pub actors: HashMap<String, ActorSheet>,
@@ -122,6 +127,8 @@ impl Campaign {
         };
 
         let (world_md, world_kind) = load_world_body(&pack_root)?;
+        let intro_md = load_pack_prose(&pack_root, "intro.md");
+        let outro_md = load_pack_prose(&pack_root, "outro.md");
         let goals = load_goals(&pack_root)?;
         let scenes = load_records(&pack_root.join("scenes"), |scene: &SceneDef| scene.id.clone())?;
         let mut actors =
@@ -158,6 +165,8 @@ impl Campaign {
             config,
             world_md,
             world_kind,
+            intro_md,
+            outro_md,
             goals,
             scenes,
             actors,
@@ -547,6 +556,8 @@ writable_paths = ["state.*", "runtime", "runtime.*"]
             config: HexConfig::default(),
             world_md: "# Test".into(),
             world_kind: WorldFileKind::Markdown,
+            intro_md: String::new(),
+            outro_md: String::new(),
             goals: GoalsDoc { goals: vec![] },
             scenes: HashMap::new(),
             actors: HashMap::new(),
@@ -594,6 +605,8 @@ writable_paths = ["state.*", "runtime", "runtime.*"]
             config: HexConfig::default(),
             world_md: String::new(),
             world_kind: WorldFileKind::Markdown,
+            intro_md: String::new(),
+            outro_md: String::new(),
             goals: GoalsDoc { goals: vec![] },
             scenes: HashMap::new(),
             actors: HashMap::new(),
@@ -603,6 +616,31 @@ writable_paths = ["state.*", "runtime", "runtime.*"]
             session: SessionMeta::default(),
             dirty: false,
         }
+    }
+
+    #[test]
+    fn load_reads_intro_and_outro() {
+        let root = std::env::temp_dir().join(format!("hexbee-intro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pack = root.join("canon");
+        let save = root.join("saves").join("default");
+        fs::create_dir_all(&pack).unwrap();
+        fs::create_dir_all(&save).unwrap();
+        fs::write(pack.join("world.md"), "# Pack\n").unwrap();
+        fs::write(
+            pack.join("hex.toml"),
+            r#"id = "t"
+name = "T"
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+        fs::write(pack.join("intro.md"), "Welcome traveler.").unwrap();
+        fs::write(pack.join("outro.md"), "You won.").unwrap();
+        let campaign = Campaign::load(&root).unwrap();
+        assert!(campaign.intro_md.contains("Welcome"));
+        assert!(campaign.outro_md.contains("won"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -667,8 +705,11 @@ writable_paths = ["state.*", "runtime", "runtime.*"]
                 temperament: String::new(),
                 description: String::new(),
                 weapon: String::new(),
+                weapon_damage: None,
+                weapon_reach: None,
                 likes: vec![],
                 taboos: vec![],
+                progress: None,
             },
         );
         let mut campaign = empty_campaign();

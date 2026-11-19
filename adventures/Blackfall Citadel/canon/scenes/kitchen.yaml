@@ -1,0 +1,18 @@
+# Place in The Blackfall Citadel.
+id: Kitchen
+name: Citidel Kitchen
+description: A large Kitchen. Looks big enough to cater feed many people.
+exits:
+  - Canteena
+  - Hallway
+props:
+  - Tables
+  - Baskests of food
+  - Cooking Furnaces
+  - Wood Stoves
+  - Candelabra
+  - Firewood
+  - Food Elevator
+main: Ogre
+occupants: []
+flags: {}

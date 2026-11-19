@@ -4,7 +4,6 @@ use rand::Rng;
 
 use crate::skills::{ability_mod, Ability};
 
-use super::body::CreatureSize;
 use super::log::{CombatEvent, RoundLog};
 use super::pipeline::Fighter;
 use super::proficiency::ProficiencyRank;
@@ -61,7 +60,7 @@ fn _ability_used() -> Ability {
 mod tests {
     use super::*;
     use crate::combat::armor::ArmorPiece;
-    use crate::combat::body::BodyPlan;
+    use crate::combat::body::{BodyPlan, CreatureSize};
     use crate::combat::injury::InjurySheet;
     use crate::weapons::Weapon;
     use rand::rngs::StdRng;
@@ -84,6 +83,9 @@ mod tests {
             armor: vec![ArmorPiece::clothing()],
             injuries: InjurySheet::default(),
             is_player: false,
+            reach_override: None,
+            prefer_mechanism: None,
+            ranged_override: None,
         }
     }
 

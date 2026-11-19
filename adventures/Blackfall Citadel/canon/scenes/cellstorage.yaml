@@ -1,0 +1,16 @@
+# Place in The Blackfall Citadel.
+id: PStorage
+name: Prison Storage
+description: "Prison storage: crates, chests, and coffins stacked in the dark."
+exits:
+  - H1
+  - CB2
+  - Pro
+props:
+  - Crates
+  - Chests
+  - Used Coffins
+  - Empty Coffins
+main: null
+occupants: []
+flags: {}

@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-use crate::state::NpcId;
+use crate::state::{NpcId, Sex};
 use crate::weapons::Weapon;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterCard {
     pub id: String,
     pub name: String,
+    pub sex: Sex,
     pub temperament: String,
     pub description: String,
     pub voice: String,
@@ -18,8 +19,13 @@ pub struct CharacterCard {
 impl CharacterCard {
     pub fn summary(&self) -> String {
         format!(
-            "{} — {}. {}. Voice: {}. Weapon: {}.",
-            self.name, self.temperament, self.description, self.voice, self.weapon
+            "{} ({}) — {}. {}. Voice: {}. Weapon: {}.",
+            self.name,
+            self.sex.as_str(),
+            self.temperament,
+            self.description,
+            self.voice,
+            self.weapon
         )
     }
 
@@ -31,7 +37,13 @@ impl CharacterCard {
             .next()
             .unwrap_or(self.temperament.as_str())
             .trim();
-        format!("{}: {}, {}", self.name, temper, self.voice)
+        format!(
+            "{}: sex={}, {}, {}",
+            self.name,
+            self.sex.as_str(),
+            temper,
+            self.voice
+        )
     }
 
     /// Dialog-facing card slice for Actor (~240 chars): voice, temper, likes/taboos.
@@ -52,8 +64,9 @@ impl CharacterCard {
             .collect::<Vec<_>>()
             .join(", ");
         let mut s = format!(
-            "{} | voice: {} | temper: {}",
+            "{} | sex={} | voice: {} | temper: {}",
             self.name,
+            self.sex.as_str(),
             first_sentence(self.voice.trim(), 60),
             temper
         );
@@ -76,7 +89,7 @@ impl CharacterCard {
         if desc.is_empty() {
             self.voice_tag()
         } else {
-            format!("{} — {desc}", self.name)
+            format!("{} (sex={}) — {desc}", self.name, self.sex.as_str())
         }
     }
 
@@ -85,13 +98,43 @@ impl CharacterCard {
         let icon = self
             .npc_id()
             .map(|id| id.icon())
-            .unwrap_or_else(|| crate::organs::npc_display_icon(&self.id));
+            .unwrap_or_else(|| {
+                // Ambient ids are often slugs; name/description carry dog/cat/etc.
+                let blob = format!("{} {} {}", self.id, self.name, self.description);
+                crate::organs::npc_display_icon(&blob)
+            });
         let desc = self.description.trim();
         if desc.is_empty() {
             format!("· {icon} {}", self.name)
         } else {
             format!("· {icon} {} — {desc}", self.name)
         }
+    }
+
+    /// Multi-line debug dump for `view card`.
+    pub fn debug_dump(&self) -> String {
+        let likes = if self.likes.is_empty() {
+            "(none)".into()
+        } else {
+            self.likes.join(", ")
+        };
+        let taboos = if self.taboos.is_empty() {
+            "(none)".into()
+        } else {
+            self.taboos.join(", ")
+        };
+        format!(
+            "id: {}\nname: {}\nsex: {}\ndescription: {}\ntemperament: {}\nvoice: {}\nweapon: {}\nlikes: {}\ntaboos: {}",
+            self.id,
+            self.name,
+            self.sex.as_str(),
+            self.description,
+            self.temperament,
+            self.voice,
+            self.weapon,
+            likes,
+            taboos
+        )
     }
 
     pub fn npc_id(&self) -> Option<NpcId> {
@@ -102,6 +145,7 @@ impl CharacterCard {
     pub fn ambient(
         id: impl Into<String>,
         name: impl Into<String>,
+        sex: Sex,
         temperament: impl Into<String>,
         description: impl Into<String>,
         voice: impl Into<String>,
@@ -109,6 +153,7 @@ impl CharacterCard {
         Self {
             id: id.into(),
             name: name.into(),
+            sex,
             temperament: temperament.into(),
             description: description.into(),
             voice: voice.into(),
@@ -132,6 +177,7 @@ impl CharacterCard {
 const DEWR: &str = r#"
 id = "dewr"
 name = "Dewr"
+sex = "male"
 temperament = "coward: snarky, unhelpful, blusters at soft marks then folds when challenged"
 description = "A goblin loitering at the tavern door, palm out, knife at his belt. He wants coin before anyone passes."
 voice = "short, mocking, crude"
@@ -143,6 +189,7 @@ taboos = ["admitting he is a coward unless cornered", "admitting his toll is a l
 const SALLY: &str = r#"
 id = "sally"
 name = "Sally"
+sex = "female"
 temperament = "flirty, warm to the player, works tips"
 description = "Attractive tavern server working the tables. Unarmed. Warm to charm and coin."
 voice = "playful, teasing"
@@ -154,6 +201,7 @@ taboos = ["violence"]
 const GROLL: &str = r#"
 id = "groll"
 name = "Groll"
+sex = "male"
 temperament = "rude, guarded"
 description = "A cloaked dragon-newt patron in the corner. Hard to see. Speaks little."
 voice = "gravelly, dismissive"
@@ -165,6 +213,7 @@ taboos = ["revealing his face", "volunteering secrets unprompted"]
 const DREMIS: &str = r#"
 id = "dremis"
 name = "Dremis"
+sex = "male"
 temperament = "dark, volatile, quick to anger and quick to forgive"
 description = "A black-and-red winged knight wreathed in smoke, fur cape, glowing red eyes. Presence like a weight on the chest."
 voice = "intense, clipped, dangerous"
@@ -217,6 +266,21 @@ mod tests {
         assert_eq!(cards.len(), 4);
         assert!(card_for(&cards, NpcId::Dewr).is_some());
         assert!(card_for(&cards, NpcId::Dremis).is_some());
+        assert_eq!(card_for(&cards, NpcId::Sally).unwrap().sex, Sex::Female);
+        assert_eq!(card_for(&cards, NpcId::Dewr).unwrap().sex, Sex::Male);
+        assert_eq!(card_for(&cards, NpcId::Groll).unwrap().sex, Sex::Male);
+        assert_eq!(card_for(&cards, NpcId::Dremis).unwrap().sex, Sex::Male);
+    }
+
+    #[test]
+    fn digests_mention_sex() {
+        let cards = load_builtin_cards();
+        let sally = card_for(&cards, NpcId::Sally).unwrap();
+        let dig = sally.dialog_digest();
+        assert!(dig.contains("sex=female"), "got {dig}");
+        let tag = sally.description_tag();
+        assert!(tag.contains("sex=female"), "got {tag}");
+        assert!(sally.summary().contains("female"), "got {}", sally.summary());
     }
 
     #[test]
@@ -229,10 +293,37 @@ mod tests {
     }
 
     #[test]
+    fn present_line_dog_and_cat_use_animal_icons() {
+        let dog = CharacterCard::ambient(
+            "ambient_7",
+            "Rusty",
+            Sex::Male,
+            "loyal",
+            "a muddy dog with a torn ear",
+            "woof",
+        );
+        let cat = CharacterCard::ambient(
+            "soft_kitty",
+            "Mews",
+            Sex::Female,
+            "aloof",
+            "a kitchen kitty on the warm stones",
+            "mrr",
+        );
+        let dog_line = dog.present_line();
+        let cat_line = cat.present_line();
+        assert!(dog_line.contains("🐕"), "got {dog_line}");
+        assert!(!dog_line.contains("🧑"), "got {dog_line}");
+        assert!(cat_line.contains("🐈"), "got {cat_line}");
+        assert!(!cat_line.contains("🧑"), "got {cat_line}");
+    }
+
+    #[test]
     fn description_tag_does_not_cut_mid_word() {
         let card = CharacterCard::ambient(
             "x",
             "X",
+            Sex::Male,
             "quiet",
             "A very long description that goes on and on about the muddy street lantern light and a goblin who wants coin before anyone passes the crooked door tonight under the rain.",
             "plain",

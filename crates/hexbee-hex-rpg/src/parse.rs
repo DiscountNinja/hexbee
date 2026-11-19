@@ -212,20 +212,12 @@ pub fn parse_action(input: &str) -> PlayerAction {
     {
         return PlayerAction::Fight(extract_npc(&joined));
     }
-    if matches_any(
-        &joined,
-        &[
-            "leave",
-            "exit",
-            "quit tavern",
-            "leave tavern",
-            "leave area",
-            "walk away",
-            "flee area",
-        ],
-    ) || joined.starts_with("leave ")
-    {
+    if crate::organs::interpret::wants_leave_command(&joined) {
         return PlayerAction::Leave;
+    }
+    if crate::organs::interpret::leave_names_a_room(&joined) {
+        // Room exit is travel — destination resolved in apply_action / resolve_travel.
+        return PlayerAction::Unknown("go".into());
     }
 
     // Soft talk targeting by name alone in a sentence

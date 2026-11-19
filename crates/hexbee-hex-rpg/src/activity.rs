@@ -162,6 +162,22 @@ pub fn home_for(npc: NpcId) -> Location {
     }
 }
 
+/// Porch is Dewr-only; sealed storage is Dremis-only. Others stay in open tavern rooms.
+pub fn npc_may_occupy(npc: NpcId, loc: Location) -> bool {
+    match loc {
+        Location::Outside => matches!(npc, NpcId::Dewr),
+        Location::StorageRoom => matches!(npc, NpcId::Dremis),
+        Location::MainHall | Location::Kitchen | Location::Upstairs => true,
+    }
+}
+
+fn allowed_neighbors(npc: NpcId, here: Location) -> Vec<Location> {
+    neighbor_rooms(here)
+        .into_iter()
+        .filter(|loc| npc_may_occupy(npc, *loc))
+        .collect()
+}
+
 /// Advance one NPC: pick activity, maybe move. Returns a delta when scene changes.
 pub fn tick_npc(world: &mut WorldState, npc: NpcId, rng: &mut impl Rng) -> Option<PresenceDelta> {
     let (scene, stance, alive) = {
@@ -174,10 +190,26 @@ pub fn tick_npc(world: &mut WorldState, npc: NpcId, rng: &mut impl Rng) -> Optio
     if !alive {
         return None;
     }
+    let from = scene;
+
+    // Rescue illegal occupancy (e.g. Groll wandered onto the porch).
+    if !npc_may_occupy(npc, from) {
+        let to = home_for(npc);
+        if let Some(rt) = world.npc_mut(npc) {
+            rt.activity = Activity::Move;
+            rt.scene = to;
+        }
+        return Some(PresenceDelta {
+            npc,
+            from,
+            to,
+            activity: Activity::Move,
+        });
+    }
+
     let marks = world.marks_at(scene);
     let weights = role_weights(npc, &stance, &marks);
     let activity = pick_weighted(&weights, rng);
-    let from = scene;
     let mut to = from;
 
     // Follow grant: always close the gap before other activity flavor.
@@ -197,18 +229,25 @@ pub fn tick_npc(world: &mut WorldState, npc: NpcId, rng: &mut impl Rng) -> Optio
 
     match activity {
         Activity::Move | Activity::Wander => {
-            let opts = neighbor_rooms(from);
-            if let Some(dest) = opts.get(rng.gen_range(0..opts.len().max(1))) {
+            let opts = allowed_neighbors(npc, from);
+            if !opts.is_empty() {
+                let dest = opts[rng.gen_range(0..opts.len())];
                 // Soft bias: stay near home unless wandering.
                 if activity == Activity::Wander || rng.gen_bool(0.45) {
-                    to = *dest;
+                    to = dest;
                 } else if rng.gen_bool(0.2) {
-                    to = home_for(npc);
+                    let home = home_for(npc);
+                    if npc_may_occupy(npc, home) {
+                        to = home;
+                    }
                 }
             }
         }
         Activity::Serve => {
-            to = serve_destination(from);
+            let dest = serve_destination(from);
+            if npc_may_occupy(npc, dest) {
+                to = dest;
+            }
         }
         Activity::Clean => {
             world.clear_mark(scene, "dirty");
@@ -221,6 +260,10 @@ pub fn tick_npc(world: &mut WorldState, npc: NpcId, rng: &mut impl Rng) -> Optio
             }
         }
         _ => {}
+    }
+
+    if !npc_may_occupy(npc, to) {
+        to = from;
     }
 
     if let Some(rt) = world.npc_mut(npc) {
@@ -319,5 +362,66 @@ mod tests {
             });
         assert!(maybe_grant_quest_follow(&mut world, NpcId::Sally));
         assert!(world.sally.stance.follow_pc);
+    }
+
+    #[test]
+    fn occupancy_porch_and_storage_locked() {
+        assert!(npc_may_occupy(NpcId::Dewr, Location::Outside));
+        assert!(!npc_may_occupy(NpcId::Groll, Location::Outside));
+        assert!(!npc_may_occupy(NpcId::Sally, Location::Outside));
+        assert!(npc_may_occupy(NpcId::Dremis, Location::StorageRoom));
+        assert!(!npc_may_occupy(NpcId::Groll, Location::StorageRoom));
+        assert!(!npc_may_occupy(NpcId::Dewr, Location::StorageRoom));
+        assert!(!npc_may_occupy(NpcId::Sally, Location::StorageRoom));
+    }
+
+    #[test]
+    fn groll_outside_ejected_to_hall_on_tick() {
+        let mut world = WorldState::default();
+        world.ensure_presence();
+        world.groll.scene = Location::Outside;
+        let mut rng = StdRng::seed_from_u64(3);
+        let d = tick_npc(&mut world, NpcId::Groll, &mut rng).expect("rescue delta");
+        assert_eq!(d.from, Location::Outside);
+        assert_eq!(d.to, Location::MainHall);
+        assert_eq!(world.groll.scene, Location::MainHall);
+    }
+
+    #[test]
+    fn groll_never_moves_to_outside_or_storage() {
+        let mut world = WorldState::default();
+        world.ensure_presence();
+        world.groll.scene = Location::MainHall;
+        let mut rng = StdRng::seed_from_u64(99);
+        for _ in 0..200 {
+            let _ = tick_npc(&mut world, NpcId::Groll, &mut rng);
+            assert_ne!(world.groll.scene, Location::Outside);
+            assert_ne!(world.groll.scene, Location::StorageRoom);
+        }
+    }
+
+    #[test]
+    fn sally_never_enters_storage() {
+        let mut world = WorldState::default();
+        world.ensure_presence();
+        world.sally.scene = Location::MainHall;
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..200 {
+            let _ = tick_npc(&mut world, NpcId::Sally, &mut rng);
+            assert_ne!(world.sally.scene, Location::StorageRoom);
+            assert_ne!(world.sally.scene, Location::Outside);
+        }
+    }
+
+    #[test]
+    fn dremis_may_remain_in_storage() {
+        let mut world = WorldState::default();
+        world.ensure_presence();
+        assert_eq!(world.dremis.scene, Location::StorageRoom);
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..40 {
+            let _ = tick_npc(&mut world, NpcId::Dremis, &mut rng);
+        }
+        assert_eq!(world.dremis.scene, Location::StorageRoom);
     }
 }

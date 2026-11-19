@@ -1,0 +1,14 @@
+# Place in The Blackfall Citadel.
+id: Pro
+name: Prison Processing
+description: Blood stained tables, hooks, saws, small cages, lots of chackles hug up.
+exits:
+  - PStorage
+  - CB2
+props:
+  - Rusty chains
+  - Tables
+  - Cages
+main: Ogre
+occupants: []
+flags: {}

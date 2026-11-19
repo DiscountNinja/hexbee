@@ -1,7 +1,6 @@
 // Scaffold organs — Director/Actor/Judge/Narrator helpers exist; live path uses purpose + dialogue.
 mod actor;
 pub mod director;
-pub use director::DirectorOrgan;
 mod judge;
 // mod narrator;
 
@@ -17,14 +16,17 @@ pub use scene_bind::{
 };
 
 pub mod interpret;
-pub use interpret::{heuristic_interpret_plan, wants_leave_command, ActionPlan, ActionTag};
+pub use interpret::{
+    heuristic_interpret_plan, wants_abandon_grounds, wants_leave_command, ActionPlan, ActionTag,
+};
 pub mod dialogue;
 pub use dialogue::{
-    generate_action_narration, generate_npc_line, generate_player_line, generate_scene_narration,
-    generate_scene_transition, template_player_line, template_scene_transition,
-    ActionNarrationRequest, DialogueRequest, PlayerSpeechRequest, SceneRequest,
-    SceneTransitionRequest,
+    generate_npc_line, generate_player_line, generate_scene_narration, generate_scene_transition,
+    template_player_line, template_scene_transition, ActionNarrationRequest, DialogueRequest,
+    PlayerSpeechRequest, SceneRequest, SceneTransitionRequest,
 };
+pub mod paint;
+pub use paint::{paint_committed_action, paint_committed_action_blocking};
 pub mod cast;
 pub mod competency;
 pub use cast::{

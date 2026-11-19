@@ -1,0 +1,23 @@
+id = "doorbell"
+name = "Doorbell Security"
+version = "0.1.0"
+
+[[grants]]
+capability = "media.write"
+kind = "grant"
+
+[[grants]]
+capability = "vision.complete"
+kind = "grant"
+
+[[grants]]
+capability = "talk.answer"
+kind = "lock"
+
+[[grants]]
+capability = "media.evict"
+kind = "lock"
+
+[[grants]]
+capability = "model.complete"
+kind = "grant"

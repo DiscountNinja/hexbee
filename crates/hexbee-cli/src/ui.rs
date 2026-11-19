@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 pub use hexbee_kernel::{term_height, FrameLayout};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -19,6 +21,12 @@ const GREEN: &str = "\x1b[32m";
 const WHITE: &str = "\x1b[97m";
 const RED: &str = "\x1b[31m";
 const CYAN: &str = "\x1b[36m";
+/// NPC spoken lines (`💬 … Name: "…"`). Distinct from amber frame / player white.
+const YELLOW: &str = "\x1b[38;5;226m";
+/// NPC physical beats (`🎬 👺 *…*`).
+const PINK: &str = "\x1b[38;5;218m";
+/// Typed commands in Options (`table pve`, `options model …`).
+const COMMAND: &str = "\x1b[38;5;114m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 const HIDE_CARET: &str = "\x1b[?25l";
@@ -117,6 +125,31 @@ pub fn draw_board(title: &str, body: &str, footer: &str, player_name: &str) {
     let _ = io::stdout().flush();
 }
 
+/// Wrap multi-line prose to `width` display columns (same rules as the frame).
+pub fn wrap_prose_lines(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        out.extend(wrap_line(line, width));
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Split wrapped rows into pages of at most `max_rows` lines (last page non-empty when input is).
+pub fn chunk_pages(rows: &[String], max_rows: usize) -> Vec<Vec<String>> {
+    if rows.is_empty() {
+        return vec![Vec::new()];
+    }
+    let cap = max_rows.max(1);
+    let mut pages = Vec::new();
+    for chunk in rows.chunks(cap) {
+        pages.push(chunk.to_vec());
+    }
+    pages
+}
+
 fn wrap_line(line: &str, width: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![String::new()];
@@ -165,10 +198,34 @@ enum LineKind {
     Check,
     Success,
     Failure,
+    Debug,
+    OptionsHeader,
+    OptionsSection,
+    OptionsDetail,
 }
 
 fn line_kind(line: &str) -> LineKind {
-    if line.contains('🎲')
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("⚙️ Options") || trimmed.starts_with("🤖 Models set") {
+        LineKind::OptionsHeader
+    } else if trimmed == "🔗 Provider"
+        || trimmed == "🧠 Models"
+        || trimmed == "🎭 Session"
+        || trimmed == "✏️ Change models"
+        || trimmed == "📁 Prefs"
+        || trimmed == "🃏 Play tips"
+    {
+        LineKind::OptionsSection
+    } else if is_options_detail(trimmed) {
+        LineKind::OptionsDetail
+    } else if trimmed.starts_with('🔧') {
+        // Organ traces — dim, not Narrator purple.
+        LineKind::Debug
+    } else if line.starts_with('🪶') {
+        // Narrator wins even when the fallback prose still names ⚔️ / a hit.
+        LineKind::Narration
+    } else if line.starts_with("♟️")
+        || line.contains('🎲')
         || line.contains('💥')
         || line.contains('💨')
         || line.contains("⚔️")
@@ -176,8 +233,6 @@ fn line_kind(line: &str) -> LineKind {
         LineKind::Check
     } else if line.starts_with("🎬") {
         LineKind::Action
-    } else if line.starts_with('🪶') {
-        LineKind::Narration
     } else if line.starts_with("💬") {
         LineKind::Chat
     } else if line.contains('✅')
@@ -197,6 +252,25 @@ fn line_kind(line: &str) -> LineKind {
     }
 }
 
+fn is_options_detail(trimmed: &str) -> bool {
+    trimmed.starts_with("⚡")
+        || trimmed.starts_with("🪶 Narration")
+        || trimmed.starts_with("💾")
+        || trimmed.starts_with("🔄")
+        || trimmed.starts_with("⚠️")
+        || trimmed.starts_with('`')
+        || trimmed.starts_with("openai-compatible")
+        || trimmed.starts_with("Actor:")
+        || trimmed.starts_with("Scene:")
+        || trimmed.starts_with("Continue budget:")
+        || trimmed.starts_with("Table:")
+        || trimmed.starts_with("Scenarios:")
+        || trimmed.starts_with("Parser:")
+        || trimmed.starts_with("Runtime:")
+        || trimmed.starts_with("Saved to")
+        || (trimmed.starts_with('/') && trimmed.contains("hexbee"))
+}
+
 fn highlight_player_name(line: &str, base_color: &str, player_name: &str) -> String {
     let name = player_name.trim();
     if name.is_empty() || name.eq_ignore_ascii_case("you") || !line.contains(name) {
@@ -208,6 +282,28 @@ fn highlight_player_name(line: &str, base_color: &str, player_name: &str) -> Str
         out.push_str(&rest[..pos]);
         out.push_str(&format!("{GREEN}{name}{RESET}{base_color}"));
         rest = &rest[pos + name.len()..];
+    }
+    out.push_str(rest);
+    out.push_str(RESET);
+    out
+}
+
+/// Paint `` `command` `` spans in COMMAND color; leave the rest in `base_color`.
+fn highlight_backtick_commands(line: &str, base_color: &str) -> String {
+    if !line.contains('`') {
+        return format!("{base_color}{line}{RESET}");
+    }
+    let mut out = String::from(base_color);
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        let command = &after_open[..close];
+        out.push_str(&format!("{BOLD}{COMMAND}`{command}`{RESET}{base_color}"));
+        rest = &after_open[close + 1..];
     }
     out.push_str(rest);
     out.push_str(RESET);
@@ -231,14 +327,80 @@ fn colorize_status_footer(footer: &str, player_name: &str) -> String {
     }
 }
 
+fn chat_is_player_speech(line: &str, player_name: &str) -> bool {
+    let name = player_name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    // Feed shape: `💬 🎭 Mira: "…"` or `💬 👺 Dewr: "…"`.
+    let marker = format!("{name}:");
+    line.contains(&marker)
+}
+
+/// Seat beats use 🎭; NPC beats use another icon then `*…*` with no seat name.
+fn action_is_current_player(line: &str, player_name: &str) -> bool {
+    let name = player_name.trim();
+    if name.is_empty() {
+        return line.contains("🎬 Act —");
+    }
+    let marker = format!(" {name} *");
+    line.contains(&marker) || line.contains("🎬 Act —")
+}
+
+fn action_is_npc_beat(line: &str) -> bool {
+    let rest = line.strip_prefix("🎬").unwrap_or(line).trim_start();
+    let Some(star) = rest.find('*') else {
+        return false;
+    };
+    let before = rest[..star].trim();
+    // `👺 *ears*` — icon only. Seat beats are `🎭 Mira *bows*`.
+    !before.is_empty() && !before.contains(char::is_whitespace)
+}
+
+fn action_base_color(line: &str, player_name: &str) -> &'static str {
+    if action_is_current_player(line, player_name) {
+        RED
+    } else if action_is_npc_beat(line) {
+        PINK
+    } else {
+        // Other seats: `🎬 🎭 Jules *…*`
+        ORANGE
+    }
+}
+
+fn chat_base_color(line: &str, player_name: &str) -> &'static str {
+    if chat_is_player_speech(line, player_name) {
+        WHITE
+    } else if line.contains("💬 🎭") {
+        // Other seat speech (same mask icon, different name).
+        ORANGE
+    } else {
+        YELLOW
+    }
+}
+
 fn colorize_with_kind(line: &str, player_name: &str, kind: LineKind) -> String {
     match kind {
         LineKind::Check => format!("{CYAN}{line}{RESET}"),
-        LineKind::Action => highlight_player_name(line, ORANGE, player_name),
+        LineKind::Action => {
+            let base = action_base_color(line, player_name);
+            highlight_player_name(line, base, player_name)
+        }
         LineKind::Narration => format!("{NARRATION}{line}{RESET}"),
-        LineKind::Chat => highlight_player_name(line, WHITE, player_name),
+        LineKind::Chat => {
+            let base = chat_base_color(line, player_name);
+            if base == WHITE {
+                highlight_player_name(line, WHITE, player_name)
+            } else {
+                format!("{base}{line}{RESET}")
+            }
+        }
         LineKind::Success => format!("{GREEN}{line}{RESET}"),
         LineKind::Failure => format!("{RED}{line}{RESET}"),
+        LineKind::OptionsHeader => format!("{BOLD}{CYAN}{line}{RESET}"),
+        LineKind::OptionsSection => format!("{BOLD}{AMBER}{line}{RESET}"),
+        LineKind::OptionsDetail => highlight_backtick_commands(line, DIM_AMBER),
+        LineKind::Debug => format!("{DIM_AMBER}{line}{RESET}"),
         LineKind::Plain => line.to_string(),
     }
 }
@@ -307,6 +469,50 @@ impl LineEditor {
     }
 }
 
+/// Wait for Space or Enter (raw key). Used for "press space to continue" gates.
+///
+/// Returns `Ok(true)` on Space/Enter, `Ok(false)` on Ctrl-C / Ctrl-D / Esc.
+pub fn wait_for_space() -> io::Result<bool> {
+    eprint!("{AMBER}press space{RESET} ");
+    let _ = io::stderr().flush();
+    enable_raw_mode()?;
+    let result = (|| -> io::Result<bool> {
+        loop {
+            match event::read()? {
+                Event::Key(key) => {
+                    // Crossterm 0.28 may emit Press + Release; only act on Press / empty kind.
+                    if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char(' ') | KeyCode::Enter => return Ok(true),
+                        KeyCode::Esc => return Ok(false),
+                        KeyCode::Char('c')
+                            if key
+                                .modifiers
+                                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                        {
+                            return Ok(false);
+                        }
+                        KeyCode::Char('d')
+                            if key
+                                .modifiers
+                                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                        {
+                            return Ok(false);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    })();
+    let _ = disable_raw_mode();
+    eprintln!();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,14 +563,42 @@ mod tests {
         let colored = colorize_event_line(line, "Mira");
         assert!(colored.contains(GREEN));
         assert!(colored.contains(WHITE));
+        assert!(
+            !colored.contains(YELLOW),
+            "player speech stays white, not NPC yellow"
+        );
     }
 
     #[test]
-    fn colorize_action_is_orange() {
-        let line = "🎬 🎭 Mira *draws a knife*";
+    fn colorize_npc_chat_is_yellow() {
+        let line = r#"💬 👺 Dewr: "Door tax. Ten gold.""#;
         let colored = colorize_event_line(line, "Mira");
-        assert!(colored.contains(ORANGE));
-        assert!(colored.contains(GREEN));
+        assert!(colored.contains(YELLOW), "NPC speech should be yellow, got {colored}");
+        assert!(!colored.contains(WHITE) || colored.starts_with(YELLOW));
+    }
+
+    #[test]
+    fn colorize_action_layers() {
+        let you = colorize_event_line("🎬 🎭 Mira *draws a knife*", "Mira");
+        assert!(you.contains(RED), "current player action is red, got {you}");
+        assert!(you.contains(GREEN), "player name still greens, got {you}");
+
+        let npc = colorize_event_line("🎬 👺 *ears flatten*", "Mira");
+        assert!(npc.contains(PINK), "NPC action is pink, got {npc}");
+
+        let other = colorize_event_line("🎬 🎭 Jules *opens the door*", "Mira");
+        assert!(other.contains(ORANGE), "other seat action is orange, got {other}");
+        assert!(!other.contains(RED), "other seat must not use player red");
+    }
+
+    #[test]
+    fn colorize_other_seat_chat_is_orange() {
+        let line = r#"💬 🎭 Jules: "After you.""#;
+        let colored = colorize_event_line(line, "Mira");
+        assert!(
+            colored.contains(ORANGE),
+            "other seat speech should be orange, got {colored}"
+        );
     }
 
     #[test]
@@ -372,6 +606,69 @@ mod tests {
         let line = "🪶 Smoke hangs low over the bar.";
         let colored = colorize_event_line(line, "");
         assert!(colored.contains(NARRATION));
+    }
+
+    #[test]
+    fn colorize_organ_trace_is_dim() {
+        let line = "🔧 Purpose Act targets=[Hall] hint=go";
+        assert_eq!(line_kind(line), LineKind::Debug);
+        let colored = colorize_event_line(line, "");
+        assert!(colored.contains(DIM_AMBER), "got {colored}");
+        assert!(!colored.contains(NARRATION));
+    }
+
+    #[test]
+    fn colorize_director_pawn_is_cyan() {
+        let line = "♟️ Goblin 1 attacks You with Knife: d20 14 → 16 vs TN 12 (margin +4) — hit";
+        let colored = colorize_event_line(line, "");
+        assert!(colored.contains(CYAN), "got {colored}");
+        assert_eq!(line_kind(line), LineKind::Check);
+    }
+
+    #[test]
+    fn chunk_pages_splits_and_last_not_empty() {
+        let rows: Vec<String> = (0..10).map(|i| format!("line{i}")).collect();
+        let pages = chunk_pages(&rows, 4);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].len(), 4);
+        assert_eq!(pages[1].len(), 4);
+        assert_eq!(pages[2].len(), 2);
+        assert!(!pages[2].is_empty());
+        let one = chunk_pages(&rows, 100);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].len(), 10);
+    }
+
+    #[test]
+    fn colorize_options_menu_layers() {
+        assert_eq!(line_kind("⚙️ Options"), LineKind::OptionsHeader);
+        assert_eq!(line_kind("🧠 Models"), LineKind::OptionsSection);
+        assert_eq!(
+            line_kind("  ⚡ Fast JSON (classify): phi4-mini"),
+            LineKind::OptionsDetail
+        );
+        assert_eq!(
+            line_kind("  🪶 Narration & speech: qwen2.5"),
+            LineKind::OptionsDetail
+        );
+        let header = colorize_event_line("⚙️ Options", "");
+        assert!(header.contains(CYAN) && header.contains(BOLD));
+        let section = colorize_event_line("🔗 Provider", "");
+        assert!(section.contains(AMBER) && section.contains(BOLD));
+        let detail = colorize_event_line("  Actor: Mira", "");
+        assert!(detail.contains(DIM_AMBER));
+        let with_cmd = colorize_event_line(
+            "  Table: `table pve` or `table pvp` (antagonists fog every handoff)",
+            "",
+        );
+        assert!(with_cmd.contains(COMMAND), "commands should use COMMAND color");
+        assert!(with_cmd.contains(DIM_AMBER), "labels stay dim amber");
+        assert!(with_cmd.contains("`table pve`"));
+        // Real narration (no leading spaces) stays purple, not options-detail.
+        assert_eq!(
+            line_kind("🪶 Smoke hangs low over the bar."),
+            LineKind::Narration
+        );
     }
 
     #[tokio::test]

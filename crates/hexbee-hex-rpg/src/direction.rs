@@ -89,7 +89,9 @@ async fn try_specific_inner(
         return None;
     }
     match direction.verb {
-        Verb::Ask | Verb::Look => Some(resolve_perceive(game, &direction).await),
+        Verb::Ask | Verb::Look => {
+            Some(resolve_perceive(game, &direction, input, llm).await)
+        }
         Verb::Talk if direction.kind != Kind::Character => {
             Some(resolve_talk(game, &direction, input, llm).await)
         }
@@ -196,6 +198,7 @@ fn asks_about_exits(lower: &str) -> bool {
     .any(|w| lower.contains(w))
 }
 
+#[allow(dead_code)] // exercised by unit tests; live path uses heuristic_with
 fn heuristic(lower: &str) -> Option<Direction> {
     heuristic_with(lower, &[])
 }
@@ -387,25 +390,6 @@ fn match_interest_phrase<'a>(
     None
 }
 
-fn canonical_subject(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
-    if let Some(name) = creature_subject(&lower) {
-        return name;
-    }
-    if NpcId::parse(&lower).is_some() {
-        return NpcId::parse(&lower).unwrap().slug().into();
-    }
-    // Keep multi-word epithets intact for soft-interest bind.
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
-        .collect();
-    if words.len() > 1 {
-        return words.join(" ");
-    }
-    words.first().copied().unwrap_or("").to_string()
-}
-
 /// Look/examine that names something other than the room itself.
 pub(crate) fn look_names_subject(lower: &str) -> bool {
     if is_room_survey_line(lower) {
@@ -552,7 +536,12 @@ fn harmless(lower: &str) -> bool {
         && !contains_any(lower, &["shove", "force", "break", "smash", "pry"])
 }
 
-async fn resolve_perceive(game: &mut TavernGame, direction: &Direction) -> Vec<GameEvent> {
+async fn resolve_perceive(
+    game: &mut TavernGame,
+    direction: &Direction,
+    player_line: &str,
+    llm: Option<&dyn LlmClient>,
+) -> Vec<GameEvent> {
     let kind = match direction.kind {
         Kind::Character => "character",
         Kind::Creature => "creature",
@@ -565,45 +554,242 @@ async fn resolve_perceive(game: &mut TavernGame, direction: &Direction) -> Vec<G
         Verb::Talk => "Talk",
         Verb::Act => "Act",
     };
-    if let Some(text) = notice_storage_seal_look(game, direction) {
-        return vec![
-            GameEvent::Debug(format!("{verb} subject={} kind={kind}", direction.subject)),
-            GameEvent::Narration(text),
-        ];
+    let debug = GameEvent::Debug(format!("{verb} subject={} kind={kind}", direction.subject));
+
+    if wants_storage_panel_look(game, direction) {
+        game.world.player.noticed_storage_seal = true;
+        let (fallback, locked) = storage_panel_examine(&game.world.player);
+        let mut events = vec![debug];
+        events.extend(
+            game.examine_paint(
+                llm,
+                "the proud wall panel",
+                locked,
+                Some(player_line),
+                fallback,
+                &[],
+            )
+            .await,
+        );
+        return events;
     }
-    let text = match direction.kind {
-        Kind::Character => character_answer(game, direction),
-        Kind::Creature => creature_answer(game, direction),
-        Kind::Object => object_answer(game, direction),
-        Kind::Place => look_scene_line(&game.world, &game.scene),
-    };
-    vec![
-        GameEvent::Debug(format!("{verb} subject={} kind={kind}", direction.subject)),
-        GameEvent::Narration(text),
-    ]
+
+    // Ask that is only presence/yes-no stays short; Look gets detail paint.
+    if direction.verb == Verb::Ask && direction.kind != Kind::Place {
+        let text = match direction.kind {
+            Kind::Character => character_answer(game, direction),
+            Kind::Creature => creature_answer(game, direction),
+            Kind::Object => object_answer(game, direction),
+            Kind::Place => look_scene_line(&game.world, &game.scene),
+        };
+        return vec![debug, GameEvent::Narration(text)];
+    }
+
+    match direction.kind {
+        Kind::Character => {
+            let visible = SceneCoordinator::visible_npcs(&game.world);
+            if direction.subject.is_empty() || direction.subject == "anyone" {
+                let text = character_answer(game, direction);
+                return vec![debug, GameEvent::Narration(text)];
+            }
+            let Some(id) = resolve_npc_subject(game, &direction.subject) else {
+                return vec![
+                    debug,
+                    GameEvent::Narration(format!("No one called {} is here.", direction.subject)),
+                ];
+            };
+            if !visible.contains(&id) {
+                return vec![
+                    debug,
+                    GameEvent::Narration(format!("{} isn't here.", id.display_name())),
+                ];
+            }
+            let tag = card_for(&game.cards, id)
+                .map(|c| c.description_tag())
+                .unwrap_or_else(|| format!("{} is here.", id.display_name()));
+            let involved = card_for(&game.cards, id)
+                .map(|c| vec![c.description_tag()])
+                .unwrap_or_default();
+            let mut events = vec![debug];
+            events.extend(
+                game.examine_paint(
+                    llm,
+                    id.display_name(),
+                    vec![
+                        format!("examine_subject={}", id.slug()),
+                        "examine_kind=character".into(),
+                        format!("card={tag}"),
+                    ],
+                    Some(player_line),
+                    tag,
+                    &involved,
+                )
+                .await,
+            );
+            events
+        }
+        Kind::Creature => {
+            let fallback = creature_answer(game, direction);
+            if fallback.starts_with("No ") {
+                return vec![debug, GameEvent::Narration(fallback)];
+            }
+            let label = if direction.subject.is_empty() {
+                "the creature".into()
+            } else {
+                direction.subject.clone()
+            };
+            let (paint_fallback, locked) =
+                soft_subject_examine(game, &direction.subject, SoftInterestKind::Creature)
+                    .unwrap_or_else(|| {
+                        (
+                            fallback.clone(),
+                            vec![
+                                "examine_kind=creature".into(),
+                                format!("examine_subject={label}"),
+                                format!("known={fallback}"),
+                            ],
+                        )
+                    });
+            let mut events = vec![debug];
+            events.extend(
+                game.examine_paint(
+                    llm,
+                    &label,
+                    locked,
+                    Some(player_line),
+                    paint_fallback,
+                    &[],
+                )
+                .await,
+            );
+            events
+        }
+        Kind::Object => {
+            let fallback = object_answer(game, direction);
+            if fallback.starts_with("No ") || fallback.starts_with("Nothing ") {
+                return vec![debug, GameEvent::Narration(fallback)];
+            }
+            let label = if direction.subject.is_empty() {
+                "the object".into()
+            } else {
+                direction.subject.clone()
+            };
+            let (paint_fallback, locked) =
+                soft_subject_examine(game, &direction.subject, SoftInterestKind::Object)
+                    .unwrap_or_else(|| {
+                        (
+                            fallback.clone(),
+                            vec![
+                                "examine_kind=object".into(),
+                                format!("examine_subject={label}"),
+                                format!("known={fallback}"),
+                            ],
+                        )
+                    });
+            let mut events = vec![debug];
+            events.extend(
+                game.examine_paint(
+                    llm,
+                    &label,
+                    locked,
+                    Some(player_line),
+                    paint_fallback,
+                    &[],
+                )
+                .await,
+            );
+            events
+        }
+        Kind::Place => {
+            let text = look_scene_line(&game.world, &game.scene);
+            vec![debug, GameEvent::Narration(text)]
+        }
+    }
 }
 
 /// Main-hall look/ask at the proud panel / seam — sets the Groll explore lead flag.
-fn notice_storage_seal_look(game: &mut TavernGame, direction: &Direction) -> Option<String> {
+fn wants_storage_panel_look(game: &TavernGame, direction: &Direction) -> bool {
     if game.world.location != crate::state::Location::MainHall {
-        return None;
+        return false;
     }
     if !matches!(direction.verb, Verb::Ask | Verb::Look) {
-        return None;
+        return false;
     }
     let sub = direction.subject.to_lowercase();
-    let hit = ["panel", "seam", "wall", "storage"]
+    ["panel", "seam", "wall", "storage"]
         .iter()
-        .any(|w| sub.contains(w));
-    if !hit {
+        .any(|w| sub.contains(w))
+}
+
+fn storage_panel_examine_sealed() -> &'static str {
+    "A panel on the far wall sits a little proud of the others. A seal sits in the seam — \
+unbroken. The panel does not shift."
+}
+
+fn storage_panel_examine_open() -> &'static str {
+    "The panel on the far wall sits ajar. The seal in the seam is broken — wax cracked, \
+the way beyond no longer hidden."
+}
+
+/// Authored panel copy + locked facts from committed seal state.
+pub fn storage_panel_examine(player: &crate::state::PlayerState) -> (String, Vec<String>) {
+    if player.storage_seal_broken {
+        (
+            storage_panel_examine_open().into(),
+            vec![
+                "examine_subject=panel".into(),
+                "seal_in_seam=true".into(),
+                "seal_broken=true".into(),
+                "panel_ajar=true".into(),
+            ],
+        )
+    } else {
+        (
+            storage_panel_examine_sealed().into(),
+            vec![
+                "examine_subject=panel".into(),
+                "seal_in_seam=true".into(),
+                "seal_unbroken=true".into(),
+                "panel_does_not_shift=true".into(),
+            ],
+        )
+    }
+}
+
+/// Soft interest + entity flags → examine fallback and locked facts.
+fn soft_subject_examine(
+    game: &TavernGame,
+    subject: &str,
+    want: SoftInterestKind,
+) -> Option<(String, Vec<String>)> {
+    if subject.is_empty() {
         return None;
     }
-    game.world.player.noticed_storage_seal = true;
-    Some(
-        "A panel on the far wall sits a little proud of the others. The seam looks sealed — \
-it will not give without something you do not have yet."
-            .into(),
-    )
+    let sid = soft_play::scene_id(game.world.location);
+    let scene = game.soft.scenes.get(sid)?;
+    let interest = soft_play::find_interest(scene, subject)?;
+    if interest.kind != want {
+        return None;
+    }
+    let label = interest.label.clone();
+    let kind = match want {
+        SoftInterestKind::Object => "object",
+        SoftInterestKind::Creature => "creature",
+        SoftInterestKind::Character => "character",
+        SoftInterestKind::Place => "place",
+    };
+    let mut locked = vec![
+        format!("examine_kind={kind}"),
+        format!("examine_subject={}", interest.id),
+        format!("known={label}"),
+    ];
+    if let Some(entity) = game.soft.get_entity(sid, &interest.id) {
+        for flag in &entity.flags {
+            locked.push(format!("{flag}=true"));
+        }
+    }
+    let fallback = format!("You look closer. {label}.");
+    Some((fallback, locked))
 }
 
 fn character_answer(game: &TavernGame, direction: &Direction) -> String {

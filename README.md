@@ -11,11 +11,21 @@ A robust RPG system where the simple text world in YAML can be interpreted and r
 
 Goal: This is the steel man of the test to make the technology and understand it.
 
-## Phase 2 
+## Phase 2
 
-Tool creation. File manager, email manager, daily tasks. This is your secretary agent with power. Rather than giving an LLM buttons to full destructive power over your computer. Command calls are strict, categorized, and put on a schedule. 
+**Platform spine:** a control-plane daemon owns policy, permissions, and an embedded SQLite store. A scheduler decides *what/when*; a dispatcher decides *where*. Workers (inference, media encode, vision) execute only and report on a result channel — they never write the authoritative DB. An LLM gateway handles model selection, budgets, and provider routing separately from inference execution.
 
-Goal: Create a personal assistant & make it valuable to make your time more effective.
+Thin desktop client and tray talk to the daemon. An **Android kiosk** is extended hardware (camera, mic, doorbell), not the archive owner. First product hex on the spine: doorbell/security (retention, vision day-summary, talk-agent behind grants). Secretary/mail remains a later hex on the same spine.
+
+HexBee still talks to external tools as an **MCP client** (`~/.config/hexbee/mcp.toml`). RPG play stays available via the CLI; scheduled product work runs through the daemon.
+
+```bash
+cargo run -p hexbee-cli -- daemon          # control plane (localhost API)
+cargo run -p hexbee-cli -- client status   # thin operator client
+cargo run -p hexbee-cli -- device-sim      # kiosk simulator
+```
+
+Goal: a host runtime that can safely run real-world hexes without turning the daemon into a monolith.
 
 ## Phase 3
 
@@ -43,12 +53,16 @@ Phase 1: Can HexBee think and operate within a complex simulated world?
 Phase 2: Can HexBee safely perform useful work in the real world?
 Phase 3: Can HexBee coordinate sustained work across multiple agents and systems?
 
+## Brand
+
+Main icon: [`assets/hexbee-icon.png`](assets/hexbee-icon.png) (tray / autostart / Android kiosk).
+
 ## Quick start
 
 ```bash
-# fast JSON (and the fallback if the dialog tag is missing) + narration / speech model
-ollama pull qwen3.5:0.8b
+# classify / JSON + narration / speech
 ollama pull phi4-mini
+ollama pull qwen3.5:2b
 
 cargo run -p hexbee-cli
 ```
@@ -60,17 +74,36 @@ At the prompt:
 > Play Cards
 ```
 
-Environment:
+Live model swap (persists to `~/.config/hexbee/config.toml`):
+
+```text
+> options
+> options model dialog qwen3.5:2b
+> options model json phi4-mini
+```
+
+Live LLM benchmark (cold spin-up + warm runs for the configured peers):
+
+```text
+> benchmark
+> benchmark dialog 5
+> bench json
+```
+
+Environment (overrides the user config file):
 
 | Variable | Meaning |
 |----------|---------|
-| `HEXBEE_MODEL` | Ollama tag for small JSON calls, and the fallback when the dialog tag is missing (default `qwen3.5:0.8b`) |
-| `HEXBEE_DIALOG_MODEL` | Ollama tag for narration, speech, and Purpose / SceneBind (default `phi4-mini`) |
+| `HEXBEE_MODEL` | Ollama tag for classify / JSON calls, and the fallback when the dialog tag is missing (default `phi4-mini`) |
+| `HEXBEE_DIALOG_MODEL` | Ollama tag for narration, speech, and Purpose / SceneBind (default `qwen3.5:2b`) |
+| `HEXBEE_OLLAMA_URL` | Ollama base URL (default `http://127.0.0.1:11434`) |
+| `HEXBEE_CONFIG` | Path to user prefs TOML (default `~/.config/hexbee/config.toml`) |
 | `HEXBEE_OLLAMA_KEEP_ALIVE` | Ollama only: keep model loaded (`-1` default, or `30m` / seconds) |
 | `HEXBEE_SEED` | RNG seed for deterministic combat/checks |
 | `HEXBEE_LOG_FILE` | Log path (default `logs/hexbee.log`) |
 | `HEXBEE_LOG_STDERR` | Set `1` to also mirror logs to stderr |
 | `HEXBEE_LLM_TRACE` | Set `1` to log full LLM system/user/raw on each retry attempt |
+| `HEXBEE_MCP_CONFIG` | Path to MCP servers TOML (default `~/.config/hexbee/mcp.toml`) |
 | `RUST_LOG` | tracing filter |
 
 ## Architecture
@@ -80,7 +113,8 @@ hexbee-cli (shell)
   └── hexbee-kernel (interpreter, capability gate, commands)
         ├── hexbee-store (campaign files — source of truth)
         ├── hexbee-provider (LLM client)
-        └── hexbee-hex-rpg (tavern module + organs)
+        ├── hexbee-mcp (MCP client → user-configured stdio servers)
+        ├── hexbee-hex-rpg (tavern module + organs)
         └── hexbee-hex-cards (21, Hearts, five-card draw)
 ```
 
@@ -114,6 +148,9 @@ Progress auto-saves each turn. Kill the process and reload with `load <path>` or
 | `actor <id>` / `next` | Hot-seat actor switch |
 | `goal` | GM goal status from store |
 | `grants` / `locks` | Capability table / pending locks |
+| `mcp` / `mcp list` | Configured MCP servers and tools |
+| `mcp call <server> <tool> [json]` | Propose/call a tool (needs `mcp.<server>.call` grant) |
+| `approve <id>` / `deny <id>` | Release or discard a pending lock |
 | `metrics` | In-process counters |
 | `reset` / `restart` / `new game` | Wipe progress and start fresh (scene, HP, transcript) |
 | `quit` | Save-if-dirty and exit |
@@ -134,6 +171,7 @@ See `docs/hexbee_design.md` for the full design document.
 | `hexbee-store` | Campaign load/save, patches, transcript |
 | `hexbee-kernel` | Interpreter, capability gate, kernel loop |
 | `hexbee-provider` | LLM trait + Ollama client |
+| `hexbee-mcp` | MCP client (stdio servers from user config) |
 | `hexbee-hex-rpg` | Tavern hex module + organs |
 | `hexbee-hex-cards` | Cards hex (21, Hearts, five-card draw) |
 | `hexbee-cli` | REPL binary `hexbee` |

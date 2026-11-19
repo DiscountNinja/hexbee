@@ -1,0 +1,17 @@
+# Place in The Blackfall Citadel.
+id: Canteena
+name: Canteen
+description: A noisy mess hall for the garrison. Long tables, spilled stew, and heavy chairs sized for ogres.
+exits:
+  - Hallway
+  - Kitchen
+  - Cellar
+props:
+  - Fancy Chairs
+  - Fancy Tables
+  - Candle Chandeliers
+  - Large red Curtains go from the ceiling to floor.
+  - Candelabra
+main: Ogre
+occupants: []
+flags: {}
