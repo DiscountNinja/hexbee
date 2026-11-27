@@ -564,6 +564,7 @@ dependencies = [
  "chrono",
  "dirs",
  "hexbee-core",
+ "hexbee-mcp",
  "hexbee-provider",
  "hexbee-store",
  "reqwest",

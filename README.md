@@ -13,11 +13,19 @@ Goal: This is the steel man of the test to make the technology and understand it
 
 ## Phase 2
 
-**Platform spine:** a control-plane daemon owns policy, permissions, and an embedded SQLite store. A scheduler decides *what/when*; a dispatcher decides *where*. Workers (inference, media encode, vision) execute only and report on a result channel — they never write the authoritative DB. An LLM gateway handles model selection, budgets, and provider routing separately from inference execution.
+**Personal assistant + security** on a company-structured spine — reduce load on humans.
 
-Thin desktop client and tray talk to the daemon. An **Android kiosk** is extended hardware (camera, mic, doorbell), not the archive owner. First product hex on the spine: doorbell/security (retention, vision day-summary, talk-agent behind grants). Secretary/mail remains a later hex on the same spine.
+Three programs:
 
-HexBee still talks to external tools as an **MCP client** (`~/.config/hexbee/mcp.toml`). RPG play stays available via the CLI; scheduled product work runs through the daemon.
+| Program | Role |
+|---------|------|
+| **HexBee server** (`hexbee daemon`) | Policy, grants/locks, company loop, SQLite truth, **durable** video/audio/files and transcripts |
+| **Android app** (`clients/android-kiosk`) | Dual mode: **Kiosk** (door greeter / security hardware) and **Client** (operator UI on-phone). Local storage is a **temp cache** only |
+| **Operator client** (`hexbee client`, later GUI) | Status, events, locks, projects, Q&A — desktop/CLI companion |
+
+The **company spine** turns objectives into projects and work orders; the execution broker alone runs tools (grant / lock / deny). Security capture and retention work **without** a working agent; greeter and PA improve them. Android executes device tools (search, SMS, call, notify, talk UI); the server never becomes a dialer.
+
+Build order: Android dual-mode skeleton → security depth (encode / vision / transcript) → door greeter → PA device tools → company PA projects. Secretary/mail is adjacent Stage 2.5 on the same spine.
 
 ```bash
 cargo run -p hexbee-cli -- daemon          # control plane (localhost API)
@@ -25,13 +33,13 @@ cargo run -p hexbee-cli -- client status   # thin operator client
 cargo run -p hexbee-cli -- device-sim      # kiosk simulator
 ```
 
-Goal: a host runtime that can safely run real-world hexes without turning the daemon into a monolith.
+Goal: a local personal assistant and security layer that safely uses phone hardware while the host owns the archive.
 
 ## Phase 3
 
-Company-in-a-box. Expand automation to various API’s and systems. Agent managers and project managers will create goals and put agents on a schedule to meet deadlines and fit the content pipeline you need. Individual agents will collaborate within HexBee toward project goals. Automate what we can and let the human do human things.
+Outside agents collaborate *inside* HexBee. Expand automation across APIs and systems; external agent managers feed goals into HexBee’s company spine. Automate what we can and let the human do human things.
 
-Goal: Create an agent pipeline that mimics a company structure & employees for auto-managed automation with human oversight.
+Goal: sustained multi-agent collaboration with HexBee as the shared control plane and human oversight.
 
 ## Technology
 
@@ -50,8 +58,8 @@ The LLM calls are not restricted to any agent; many types of agents can easily b
 ## Philosophy
 
 Phase 1: Can HexBee think and operate within a complex simulated world?
-Phase 2: Can HexBee safely perform useful work in the real world?
-Phase 3: Can HexBee coordinate sustained work across multiple agents and systems?
+Phase 2: Can HexBee reduce human load as a local personal assistant + security system?
+Phase 3: Can HexBee host outside agents collaborating on that spine?
 
 ## Brand
 
@@ -109,13 +117,33 @@ Environment (overrides the user config file):
 ## Architecture
 
 ```
-hexbee-cli (shell)
-  └── hexbee-kernel (interpreter, capability gate, commands)
-        ├── hexbee-store (campaign files — source of truth)
-        ├── hexbee-provider (LLM client)
-        ├── hexbee-mcp (MCP client → user-configured stdio servers)
-        ├── hexbee-hex-rpg (tavern module + organs)
-        └── hexbee-hex-cards (21, Hearts, five-card draw)
+hexbee-cli (shell / operator client)
+  ├── hexbee-kernel (play REPL: RPG Phase 1 harness)
+  └── hexbee-daemon (Phase 2 server)
+        ├── company spine (projects, work orders, review, budgets)
+        ├── execution broker + device tool queue
+        ├── media archive + retention (phone cache is temporary)
+        ├── security / doorbell hex (agent-optional)
+        └── later: mail hex on the same spine
+
+clients/android-kiosk (same binary, two modes)
+  ├── Kiosk  — camera, mic, doorbell, greeter, upload clips
+  └── Client — status, events, locks, projects (PA operator on-phone)
+```
+
+Company operators:
+
+```bash
+hexbee client project echo: hello
+hexbee client tick
+hexbee client show <project_id>
+hexbee client events
+hexbee client pause <project_id>
+hexbee client continue <project_id>
+hexbee client questions <project_id>
+hexbee client answer <project_id> <question_id> <text...>
+hexbee client locks
+hexbee client approve <lock_id>
 ```
 
 ## Campaign layout

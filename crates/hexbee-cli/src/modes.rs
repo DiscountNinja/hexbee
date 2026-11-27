@@ -48,8 +48,15 @@ HexBee
   hexbee device-sim      Simulate Android kiosk (pair + press + clip)
 
 client commands:
-  status | events | jobs | workers | devices | pair <name>
-  cancel <job_id> | grant <capability> <kind>
+  status | events | jobs | workers | devices | projects | tools | locks
+  pair [name] | cancel <job_id> | grant <capability> <kind>
+  project <objective...>     create company project
+  show <project_id>          project + work orders
+  pause|continue|pcancel <project_id>
+  tick                       run one company manager tick
+  questions <project_id>
+  answer <project_id> <question_id> <text...>
+  approve|deny <lock_id>
 "
     );
 }
@@ -93,6 +100,42 @@ async fn run_client_cmd(args: &[String]) -> Result<(), String> {
         "jobs" => client.jobs(30).await,
         "workers" => client.workers().await,
         "devices" => client.devices().await,
+        "projects" => client.projects(30).await,
+        "tools" => client.company_tools().await,
+        "locks" => client.locks(30).await,
+        "tick" => client.company_tick().await,
+        "questions" => {
+            let id = args.get(2).ok_or("usage: client questions <project_id>")?;
+            client.questions(id).await
+        }
+        "answer" => {
+            let pid = args.get(2).ok_or("usage: client answer <project_id> <question_id> <text...>")?;
+            let qid = args.get(3).ok_or("usage: client answer <project_id> <question_id> <text...>")?;
+            let text = args[4..].join(" ");
+            if text.trim().is_empty() {
+                return Err("usage: client answer <project_id> <question_id> <text...>".into());
+            }
+            client.answer_question(pid, qid, &text).await
+        }
+        "project" => {
+            let objective = args[2..].join(" ");
+            if objective.trim().is_empty() {
+                return Err("usage: client project <objective...>".into());
+            }
+            client.create_project(&objective).await
+        }
+        "show" => {
+            let id = args.get(2).ok_or("usage: client show <project_id>")?;
+            client.project(id).await
+        }
+        "pause" => {
+            let id = args.get(2).ok_or("usage: client pause <project_id>")?;
+            client.pause_project(id).await
+        }
+        "continue" => {
+            let id = args.get(2).ok_or("usage: client continue <project_id>")?;
+            client.continue_project(id).await
+        }
         "pair" => {
             let name = args.get(2).map(|s| s.as_str()).unwrap_or("kiosk-1");
             client.pair_device(name, "android_kiosk").await
@@ -100,6 +143,18 @@ async fn run_client_cmd(args: &[String]) -> Result<(), String> {
         "cancel" => {
             let id = args.get(2).ok_or("usage: client cancel <job_id>")?;
             client.cancel_job(id).await
+        }
+        "pcancel" => {
+            let id = args.get(2).ok_or("usage: client pcancel <project_id>")?;
+            client.cancel_project(id).await
+        }
+        "approve" => {
+            let id = args.get(2).ok_or("usage: client approve <lock_id>")?;
+            client.approve_lock(id).await
+        }
+        "deny" => {
+            let id = args.get(2).ok_or("usage: client deny <lock_id>")?;
+            client.deny_lock(id).await
         }
         "grant" => {
             let cap = args.get(2).ok_or("usage: client grant <capability> <kind>")?;

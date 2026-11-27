@@ -10,6 +10,8 @@ use tracing::{info, warn};
 
 use crate::api::{router, ApiState};
 use crate::commit::ResultCommitter;
+use crate::company::ProjectManager;
+use crate::device_tools::DeviceToolBus;
 use crate::dispatcher::Dispatcher;
 use crate::doorbell::DoorbellHex;
 use crate::error::{DaemonError, DaemonResult};
@@ -63,6 +65,8 @@ pub async fn run_daemon(config: DaemonConfig) -> DaemonResult<()> {
     let store = Arc::new(DaemonStore::open(&config.data_dir)?);
     let gate = Arc::new(DaemonGate::new(store.clone()));
     let doorbell = Arc::new(DoorbellHex::new(store.clone(), gate.clone()));
+    let company = Arc::new(ProjectManager::new(store.clone(), gate.clone()));
+    let device_tools = Arc::new(DeviceToolBus::new(store.clone(), gate.clone()));
     let gateway = Arc::new(LlmGateway::new(config.gateway.clone()));
     let scheduler = Scheduler::new(store.clone());
     let dispatcher = Dispatcher::new(store.clone());
@@ -99,8 +103,9 @@ pub async fn run_daemon(config: DaemonConfig) -> DaemonResult<()> {
         }
     });
 
-    // Scheduler → dispatcher → workers tick
+    // Scheduler → dispatcher → workers tick; company manager on same cadence
     let tick_store = store.clone();
+    let tick_company = company.clone();
     let tick_ms = config.tick_ms;
     let work_tx_tick = work_tx.clone();
     tokio::spawn(async move {
@@ -109,6 +114,9 @@ pub async fn run_daemon(config: DaemonConfig) -> DaemonResult<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
         loop {
             interval.tick().await;
+            if let Err(e) = tick_company.tick() {
+                warn!(error = %e, "company manager tick failed");
+            }
             match scheduler.tick(16) {
                 Ok(ready) if !ready.is_empty() => match dispatcher.place(&ready) {
                     Ok(placements) => {
@@ -140,6 +148,8 @@ pub async fn run_daemon(config: DaemonConfig) -> DaemonResult<()> {
         store: store.clone(),
         gate,
         doorbell,
+        company,
+        device_tools,
         handle,
     };
     let app = router(api_state);

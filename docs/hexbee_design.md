@@ -16,7 +16,7 @@ HexBee is an open-source, local-first runtime that treats language models as org
 
 The useful slogan is incomplete: “making dumb AI smart.” The smarter part is scaffolding. Small models with short context (working assumption: ~40K-class local agents) become useful when they never have to remember the world, invent the rules, decide what is true, or fire a side effect.
 
-Version 1 proves the kernel on a text RPG hex. That genre is a test harness, not the ceiling. If a short scene can be saved, killed, reloaded, and continued without stat drift or “I-win” exploits, the same kernel can host product hexes on a shared control-plane daemon: security/doorbell first, then secretary/mail and heavier creative hexes.
+Version 1 proves the kernel on a text RPG hex. That genre is a test harness, not the ceiling. If a short scene can be saved, killed, reloaded, and continued without stat drift or “I-win” exploits, the same kernel hosts Phase 2 personal-assistant and security hexes on a shared control-plane daemon (Android dual-mode hardware, host archive), then secretary/mail and heavier creative hexes.
 
 ---
 
@@ -293,13 +293,23 @@ The kernel starts from an empty grant set. An organ may **emit** a request. It m
 | `mail.delete` | Destroy a remote message | deny | **hard lock** | deny |
 | `cal.schedule` | Create a calendar event | deny | **hard lock** | deny |
 | `mcp.<server>.call` | Call a tool on a user-configured MCP server | deny | lock / grant | deny |
-| `fs.write_outside_campaign` | Touch files outside the campaign tree | deny | deny | lock |
-| `proc.exec` | Run a subprocess | deny | deny | lock |
+| `fs.write_outside_campaign` | Touch files outside the campaign tree | deny | **lock** (company broker; staged until real write enabled) | lock |
+| `proc.exec` | Run a subprocess | deny | **lock** (company broker; staged dry-run after approve) | lock |
+| `company.execute` | Run a company execute seat | deny | grant | grant |
+| `company.tool.echo` | Local echo tool via company broker | deny | grant | grant |
+| `company.tool.write_artifact` | Local artifact write via company broker | deny | grant | grant |
 | `audio.control` | Change host volume / music | lock / stub | deny | deny |
 | `media.write` | Accept device media into host archive | deny | grant (narrow) | deny |
 | `vision.complete` | Run vision/summary organs over media | deny | grant / lock | deny |
 | `talk.answer` | Doorbell / kiosk talk agent reply | deny | lock | deny |
 | `media.evict` | Delete or overwrite archived media | deny | program / lock | deny |
+| `device.notify` | Push a local notification on a paired Android device | deny | grant / lock | deny |
+| `device.search_web` | Device-side web search / result digest | deny | lock | deny |
+| `device.sms.send` | Send SMS via Android telephony | deny | **hard lock** | deny |
+| `device.sms.read` | Read SMS (metadata/body per policy) | deny | lock | deny |
+| `device.call.place` | Place a phone call via Android dialer | deny | **hard lock** | deny |
+| `device.call.end` | End an in-progress call | deny | lock | deny |
+| `media.transcribe` | Transcript / caption from archived audio or image frames | deny | grant / lock | deny |
 
 MCP servers are configured in user space (`~/.config/hexbee/mcp.toml` or `HEXBEE_MCP_CONFIG`), never in the campaign tree. Spawning those stdio children is **program-owned**; models do not get a free `proc.exec`. Each call still needs `mcp.<server_id>.call` in the hex grant table (default-deny). Operator commands: `mcp list`, `mcp call <server> <tool> [json]`, then `approve <id>` / `deny <id>` when the kind is `lock`.
 
@@ -538,30 +548,94 @@ Ship one short module: a single location or two, three actors, one GM goal that 
 - `hex.toml` validation including grants
 - Operator-visible traces (which organ ran, what was committed, what was denied)
 
-### Stage 2 — Platform spine (control plane)
+### Stage 2 — Personal assistant + security (company spine)
 
-Phase 2 is the **runtime spine**, not endless RPG polish. Secretary/mail remains a *hex on the spine*, not the definition of Stage 2.
+Phase 2 product goal: **reduce load on humans** with a local personal assistant and a security/greeter layer. The company-structured runtime spine is the control loop; PA and security are product hexes and Android tool backends on that loop — not a second architecture. Secretary/mail remains Stage 2.5 on the same spine.
 
-- **Control-plane daemon:** owns grants, pairing, job truth, API, and all authoritative SQLite writes
-- **Scheduler ≠ dispatcher:** scheduler decides *what* and *when*; dispatcher decides *where* (worker capabilities / hardware)
-- **Result channel:** completion, errors, progress, worker health, cancellation acks; daemon validate-and-commit
-- **LLM gateway ≠ inference worker:** gateway owns model selection, context, budgets, provider routing, lifecycle; worker only executes inference (local or remote behind the same interface)
-- Workers (inference, media.encode, vision) never write authoritative DB; encode/LLM must not stall the daemon API loop
-- Thin desktop client + Linux tray/autostart as interfaces
-- **Android kiosk = extended hardware** (camera, mic, doorbell), not the policy owner or long-term archive
-- First product hex on the spine: **doorbell / security** (retention, vision day-summary, talk-agent behind grants)
+#### Three programs
+
+| Program | Owns | Does not own |
+|---|---|---|
+| HexBee server (`hexbee-daemon`) | Policy, grants/locks, company loop, SQLite, **durable** media/transcripts/retention | Camera, dialer, SMS radio, long-term UI |
+| Android app (`clients/android-kiosk`) | Dual mode **Kiosk** (security/greeter hardware) and **Client** (operator UI); execute `device.*` tools; rolling **temp cache** | Archive of record; raising capability ceiling |
+| Operator client (`hexbee client` → later GUI) | Status, events, locks, projects, Q&A, grants | Device capture |
+
+Cache rule: Android may keep a short rolling cache (time/size capped). The daemon `media/` tree + SQLite is source of truth; host eviction remains program-owned.
+
+#### Capability divisions
+
+**Division A — Security (agent-optional).** Deterministic jobs must work without a PA. Capture (doorbell / event clips / audio), host archive + retention, encode, vision / image→transcript / day summary, operator alerts. Greeter talk stays behind `talk.answer` lock. PA later improves triage (“what happened at the door?”).
+
+**Division A milestones (security depth):**
+
+1. Reliable multipart upload + retention under a size cap (shipped stub path)
+2. Real encode worker (replace `*.encoded.stub`) for archival formats
+3. Vision day-summary from archived frames (replace canned text)
+4. `media.transcribe` job: captions/transcripts from audio or key frames → searchable event text
+5. Operator alerts on `events` for press / motion / talk without requiring company projects
+
+**Division B — Door greeter (agentic, Android-fronted).** Kiosk mode: press, speak, listen. Talk is a spine job or company work order; Android is mic/speaker/UI; server owns dialogue policy and exchange archive.
+
+**Division C — Personal assistant tools (Android as tool runtime).** Company workers select tools; broker authorizes; Android executes:
+
+| Capability | Android | Server |
+|---|---|---|
+| `device.notify` | Local notification | Log; grant or lock |
+| `device.search_web` | Search UI / result digest | Budget; lock by default |
+| `device.sms.send` / `device.sms.read` | Telephony / SMS | **Hard lock** send; archive metadata after approve |
+| `device.call.place` / `device.call.end` | Dialer | **Hard lock** place; log |
+
+Lock UX: approve shows the exact To / body / number before the device runs the action. No silent SMS/call because a model asked.
+
+**Device tool bus:**
+
+```text
+Worker / PA → broker.submit(device.*)
+  → grant | lock | deny  (ToolExecutionResult)
+  → if allowed: enqueue device_tool_requests (pending)
+  → Android (kiosk or client) polls GET /v1/devices/tools/pending
+  → executes locally
+  → POST /v1/devices/tools/{id}/result
+  → daemon commits result; broker resumes work order
+```
+
+Pairing roles: `android_kiosk` | `android_client` (same app, mode switch).
+
+**Division D — Company spine (shipping).** Decompose PA objectives, review, budgets, Q&A, escalate. Objectives like “text Mom I’m late” or “summarize today’s door events” become projects that call A–C tools.
+
+#### Company layer (unchanged rules)
+
+- Program owns truth; seats propose; subdivision requests are PM-created only
+- Broker owns company dispatch, concurrency, budgets, uniform tool results
+- Review mandatory; exhausted retries escalate; budgets are scalable guardrails
+
+#### Build order (security first)
+
+1. Docs + dual-mode Android contract (this section / README / android-kiosk README)
+2. Android dual-mode skeleton (Kiosk doorbell/upload + Client status/locks)
+3. Security depth (encode / vision / transcript milestones above)
+4. Greeter talk loop on kiosk
+5. PA device tool bus + `notify`, then SMS/call/search behind locks
+6. Company PA projects composing door + messaging tools
+
+#### Endgame build capacity
+
+`proc.exec` / `fs.write_outside_campaign` remain lock-gated staged tools for later creative hexes — not the Phase 2 PA definition.
+
+Operator visibility: `hexbee client projects|show|events|locks|tick|pause|continue|questions|answer|approve|deny`.
 
 ### Stage 2.5 — Secretary hex (on the spine)
 
 - IMAP/SMTP as structured objects in the store
 - Drafts only by default (`mail.draft` granted)
 - Hard locks on `mail.send`, `mail.delete`, `cal.schedule`
-- Same gate and daemon job path as other hexes
+- Same gate and daemon job path as other hexes; may create company projects for multi-step mail work
+- Adjacent to Division C (another tool backend), not a Phase rewrite
 
-### Stage 3 — Creative / build hexes
+### Stage 3 — Outside agents on the spine
 
-- Book, research, or app-building modules
-- Dynamic manager trees spawned per task
+- External agents and APIs collaborate *inside* HexBee by submitting objectives / work into the company spine
+- Book, research, or app-building modules remain hexes that register tools and grants — they do not own persistence
 - `proc.exec` and extra filesystem only behind locks
 - Still no model-owned persistence
 
@@ -593,13 +667,17 @@ HexBee is a control-plane daemon plus interfaces and extended hardware:
 | Piece | Role | Status |
 |---|---|---|
 | Daemon / service | Always-on hub; owns truth, grants, SQLite commit, scheduling | Stage 2 spine |
+| Company manager | Projects, work orders, seats, mandatory review, budgets, pause/continue | Stage 2 company |
+| Execution broker | Validate tool args → grant/lock/deny → execute → log | Stage 2 company |
 | Scheduler | What work runs and when (priority, deps, retry, cancel) | Stage 2 spine |
 | Dispatcher | Where work runs (worker capabilities, hardware capacity) | Stage 2 spine |
 | Result channel | Completion, errors, progress, health, cancel acks | Stage 2 spine |
 | LLM gateway | Model selection, budgets, provider routing, lifecycle | Stage 2 spine |
-| Workers | Inference / encode / vision execute only; no authoritative DB writes | Stage 2 spine |
-| Local REPL / GUI client | Thin UI: status, event log, locks, hex control | REPL + thin client |
-| Android kiosk | Extended hardware: camera, mic, doorbell events/clips | Stage 2 stub |
+| Workers | Inference / encode / vision / company seats execute only; no authoritative DB writes | Stage 2 spine |
+| Local REPL / GUI client | Thin UI: status, event log, locks, projects, Q&A | REPL + thin client |
+| Android app (kiosk mode) | Door/security hardware: camera, mic, doorbell, greeter; temp cache | Stage 2 skeleton |
+| Android app (client mode) | On-phone operator client + `device.*` tool executor | Stage 2 skeleton |
+| Device tool queue | Pending `device.*` requests; device posts results | Stage 2 spine |
 | **MCP client** | Outward tool ecosystem under the gate | Shipped |
 | HexBee RPC / localhost API | Control plane between HexBee programs and devices | Stage 2 spine |
 

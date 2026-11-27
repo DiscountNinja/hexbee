@@ -8,6 +8,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::company::manager::NewWorkOrder;
+use crate::company::types::{
+    LockRequestRow, Project, ProjectBudget, ProjectComplexity, ProjectQuestion, ProjectStatus,
+    ProjectUsage, ReviewRecord, Seat, WorkOrder, WorkOrderStatus,
+};
+use crate::device_tools::{DeviceToolRequest, DeviceToolStatus};
 use crate::error::{DaemonError, DaemonResult};
 use crate::jobs::{EnqueueJob, JobRecord, JobStatus, WorkerCapability};
 
@@ -91,6 +97,93 @@ CREATE TABLE IF NOT EXISTS job_progress (
     percent INTEGER,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY NOT NULL,
+    objective TEXT NOT NULL,
+    status TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0,
+    complexity TEXT NOT NULL,
+    budget_json TEXT NOT NULL,
+    usage_json TEXT NOT NULL,
+    deliverable_json TEXT,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_questions (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    answer TEXT,
+    created_at TEXT NOT NULL,
+    answered_at TEXT,
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_questions_project
+    ON project_questions(project_id);
+
+CREATE TABLE IF NOT EXISTS work_orders (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    parent_work_order_id TEXT,
+    objective TEXT NOT NULL,
+    expected_output TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    required_capabilities_json TEXT NOT NULL,
+    constraints_json TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    acceptance_criteria_json TEXT NOT NULL,
+    assignee_seat TEXT,
+    status TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    history_json TEXT NOT NULL,
+    artifacts_json TEXT NOT NULL,
+    review_json TEXT,
+    block_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_orders_project
+    ON work_orders(project_id, status);
+
+CREATE TABLE IF NOT EXISTS lock_requests (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT,
+    work_order_id TEXT,
+    capability TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_lock_requests_status
+    ON lock_requests(status, created_at);
+
+CREATE TABLE IF NOT EXISTS device_tool_requests (
+    id TEXT PRIMARY KEY NOT NULL,
+    device_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    project_id TEXT,
+    work_order_id TEXT,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_tools_device_status
+    ON device_tool_requests(device_id, status, created_at);
 "#;
 
 pub struct DaemonStore {
@@ -137,6 +230,20 @@ impl DaemonStore {
             ("media.evict", "lock"),
             ("model.complete", "grant"),
             ("daemon.admin", "grant"),
+            ("company.execute", "grant"),
+            ("company.tool.echo", "grant"),
+            ("company.tool.write_artifact", "grant"),
+            // Endgame build capacity: registered, hard-locked until operator approves.
+            ("proc.exec", "lock"),
+            ("fs.write_outside_campaign", "lock"),
+            // Android PA / greeter device tools (server authorizes; phone executes).
+            ("device.notify", "grant"),
+            ("device.search_web", "lock"),
+            ("device.sms.send", "lock"),
+            ("device.sms.read", "lock"),
+            ("device.call.place", "lock"),
+            ("device.call.end", "lock"),
+            ("media.transcribe", "grant"),
         ];
         let conn = self.lock()?;
         for (cap, kind) in defaults {
@@ -681,6 +788,652 @@ impl DaemonStore {
         }
         Ok(evicted)
     }
+
+    // --- Company spine: projects / work orders / locks ---
+
+    pub fn insert_project(
+        &self,
+        objective: &str,
+        complexity: ProjectComplexity,
+        budget: ProjectBudget,
+        usage: ProjectUsage,
+    ) -> DaemonResult<Project> {
+        let now = Utc::now();
+        let project = Project {
+            id: Uuid::new_v4().to_string(),
+            objective: objective.to_string(),
+            status: ProjectStatus::Active,
+            paused: false,
+            budget,
+            usage,
+            deliverable: None,
+            complexity,
+            context: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO projects(
+                id, objective, status, paused, complexity, budget_json, usage_json,
+                deliverable_json, context_json, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                project.id,
+                project.objective,
+                project.status.as_str(),
+                project.paused as i64,
+                project.complexity.as_str(),
+                serde_json::to_string(&project.budget)?,
+                serde_json::to_string(&project.usage)?,
+                Option::<String>::None,
+                project.context.to_string(),
+                project.created_at.to_rfc3339(),
+                project.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(project)
+    }
+
+    pub fn update_project(&self, project: &Project) -> DaemonResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE projects SET status=?2, paused=?3, complexity=?4, budget_json=?5,
+             usage_json=?6, deliverable_json=?7, context_json=?8, updated_at=?9 WHERE id=?1",
+            params![
+                project.id,
+                project.status.as_str(),
+                project.paused as i64,
+                project.complexity.as_str(),
+                serde_json::to_string(&project.budget)?,
+                serde_json::to_string(&project.usage)?,
+                project
+                    .deliverable
+                    .as_ref()
+                    .map(|d| d.to_string()),
+                project.context.to_string(),
+                project.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, id: &str) -> DaemonResult<Option<Project>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, objective, status, paused, complexity, budget_json, usage_json,
+                    deliverable_json, context_json, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![id],
+            row_to_project,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_projects(&self, limit: usize) -> DaemonResult<Vec<Project>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, objective, status, paused, complexity, budget_json, usage_json,
+                    deliverable_json, context_json, created_at, updated_at
+             FROM projects ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_project)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn insert_question(
+        &self,
+        project_id: &str,
+        prompt: &str,
+        context: &Value,
+    ) -> DaemonResult<ProjectQuestion> {
+        let now = Utc::now();
+        let q = ProjectQuestion {
+            id: Uuid::new_v4().to_string(),
+            project_id: project_id.to_string(),
+            prompt: prompt.to_string(),
+            context: context.clone(),
+            answer: None,
+            created_at: now,
+            answered_at: None,
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO project_questions(
+                id, project_id, prompt, context_json, answer, created_at, answered_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                q.id,
+                q.project_id,
+                q.prompt,
+                q.context.to_string(),
+                Option::<String>::None,
+                q.created_at.to_rfc3339(),
+                Option::<String>::None,
+            ],
+        )?;
+        Ok(q)
+    }
+
+    pub fn list_questions(&self, project_id: &str) -> DaemonResult<Vec<ProjectQuestion>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, prompt, context_json, answer, created_at, answered_at
+             FROM project_questions WHERE project_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], row_to_question)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn unanswered_questions(&self, project_id: &str) -> DaemonResult<Vec<ProjectQuestion>> {
+        Ok(self
+            .list_questions(project_id)?
+            .into_iter()
+            .filter(|q| q.answer.is_none())
+            .collect())
+    }
+
+    pub fn answer_question(
+        &self,
+        question_id: &str,
+        answer: &str,
+    ) -> DaemonResult<ProjectQuestion> {
+        let now = Utc::now();
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE project_questions SET answer=?2, answered_at=?3 WHERE id=?1 AND answer IS NULL",
+            params![question_id, answer, now.to_rfc3339()],
+        )?;
+        if updated == 0 {
+            return Err(DaemonError::Invalid(format!(
+                "question {question_id} missing or already answered"
+            )));
+        }
+        drop(conn);
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, prompt, context_json, answer, created_at, answered_at
+             FROM project_questions WHERE id = ?1",
+            params![question_id],
+            row_to_question,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn bump_project_tool_calls(&self, project_id: &str, n: u32) -> DaemonResult<()> {
+        let mut p = self
+            .get_project(project_id)?
+            .ok_or_else(|| DaemonError::NotFound(format!("project {project_id}")))?;
+        p.usage.tool_calls = p.usage.tool_calls.saturating_add(n);
+        p.updated_at = Utc::now();
+        self.update_project(&p)
+    }
+
+    pub fn bump_project_retries(&self, project_id: &str, n: u32) -> DaemonResult<()> {
+        let mut p = self
+            .get_project(project_id)?
+            .ok_or_else(|| DaemonError::NotFound(format!("project {project_id}")))?;
+        p.usage.retries = p.usage.retries.saturating_add(n);
+        p.updated_at = Utc::now();
+        self.update_project(&p)
+    }
+
+    pub fn insert_work_order(&self, new: NewWorkOrder<'_>) -> DaemonResult<WorkOrder> {
+        let now = Utc::now();
+        let wo = WorkOrder {
+            id: Uuid::new_v4().to_string(),
+            project_id: new.project_id.to_string(),
+            parent_work_order_id: new.parent_work_order_id.map(|s| s.to_string()),
+            objective: new.objective.to_string(),
+            expected_output: new.expected_output.to_string(),
+            context: new.context,
+            required_capabilities: new.required_capabilities,
+            constraints: new.constraints,
+            depends_on: new.depends_on,
+            acceptance_criteria: new.acceptance_criteria,
+            assignee_seat: new.assignee_seat,
+            status: new.status,
+            depth: new.depth,
+            attempts: 0,
+            max_attempts: new.max_attempts,
+            history: vec![],
+            artifacts: Value::Null,
+            review: None,
+            block_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO work_orders(
+                id, project_id, parent_work_order_id, objective, expected_output,
+                context_json, required_capabilities_json, constraints_json, depends_on_json,
+                acceptance_criteria_json, assignee_seat, status, depth, attempts, max_attempts,
+                history_json, artifacts_json, review_json, block_reason, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            params![
+                wo.id,
+                wo.project_id,
+                wo.parent_work_order_id,
+                wo.objective,
+                wo.expected_output,
+                wo.context.to_string(),
+                serde_json::to_string(&wo.required_capabilities)?,
+                wo.constraints.to_string(),
+                serde_json::to_string(&wo.depends_on)?,
+                serde_json::to_string(&wo.acceptance_criteria)?,
+                wo.assignee_seat.map(|s| s.as_str().to_string()),
+                wo.status.as_str(),
+                wo.depth,
+                wo.attempts,
+                wo.max_attempts,
+                serde_json::to_string(&wo.history)?,
+                wo.artifacts.to_string(),
+                Option::<String>::None,
+                wo.block_reason,
+                wo.created_at.to_rfc3339(),
+                wo.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(wo)
+    }
+
+    pub fn update_work_order(&self, wo: &WorkOrder) -> DaemonResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE work_orders SET
+                objective=?2, expected_output=?3, context_json=?4,
+                required_capabilities_json=?5, constraints_json=?6, depends_on_json=?7,
+                acceptance_criteria_json=?8, assignee_seat=?9, status=?10, depth=?11,
+                attempts=?12, max_attempts=?13, history_json=?14, artifacts_json=?15,
+                review_json=?16, block_reason=?17, updated_at=?18
+             WHERE id=?1",
+            params![
+                wo.id,
+                wo.objective,
+                wo.expected_output,
+                wo.context.to_string(),
+                serde_json::to_string(&wo.required_capabilities)?,
+                wo.constraints.to_string(),
+                serde_json::to_string(&wo.depends_on)?,
+                serde_json::to_string(&wo.acceptance_criteria)?,
+                wo.assignee_seat.map(|s| s.as_str().to_string()),
+                wo.status.as_str(),
+                wo.depth,
+                wo.attempts,
+                wo.max_attempts,
+                serde_json::to_string(&wo.history)?,
+                wo.artifacts.to_string(),
+                wo.review
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                wo.block_reason,
+                wo.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_work_order(&self, id: &str) -> DaemonResult<Option<WorkOrder>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, parent_work_order_id, objective, expected_output,
+                    context_json, required_capabilities_json, constraints_json, depends_on_json,
+                    acceptance_criteria_json, assignee_seat, status, depth, attempts, max_attempts,
+                    history_json, artifacts_json, review_json, block_reason, created_at, updated_at
+             FROM work_orders WHERE id = ?1",
+            params![id],
+            row_to_work_order,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_work_orders(&self, project_id: &str) -> DaemonResult<Vec<WorkOrder>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, parent_work_order_id, objective, expected_output,
+                    context_json, required_capabilities_json, constraints_json, depends_on_json,
+                    acceptance_criteria_json, assignee_seat, status, depth, attempts, max_attempts,
+                    history_json, artifacts_json, review_json, block_reason, created_at, updated_at
+             FROM work_orders WHERE project_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], row_to_work_order)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_lock_request(
+        &self,
+        project_id: Option<&str>,
+        work_order_id: Option<&str>,
+        capability: &str,
+        payload: &Value,
+    ) -> DaemonResult<LockRequestRow> {
+        let now = Utc::now();
+        let row = LockRequestRow {
+            id: Uuid::new_v4().to_string(),
+            project_id: project_id.map(|s| s.to_string()),
+            work_order_id: work_order_id.map(|s| s.to_string()),
+            capability: capability.to_string(),
+            payload: payload.clone(),
+            status: "pending".into(),
+            created_at: now,
+            resolved_at: None,
+            result: None,
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO lock_requests(
+                id, project_id, work_order_id, capability, payload_json, status,
+                result_json, created_at, resolved_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                row.id,
+                row.project_id,
+                row.work_order_id,
+                row.capability,
+                row.payload.to_string(),
+                row.status,
+                Option::<String>::None,
+                row.created_at.to_rfc3339(),
+                Option::<String>::None,
+            ],
+        )?;
+        Ok(row)
+    }
+
+    pub fn get_lock_request(&self, id: &str) -> DaemonResult<Option<LockRequestRow>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, work_order_id, capability, payload_json, status,
+                    result_json, created_at, resolved_at
+             FROM lock_requests WHERE id = ?1",
+            params![id],
+            row_to_lock,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_lock_requests(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> DaemonResult<Vec<LockRequestRow>> {
+        let conn = self.lock()?;
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, work_order_id, capability, payload_json, status,
+                        result_json, created_at, resolved_at
+                 FROM lock_requests WHERE project_id = ?1
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![pid, limit as i64], row_to_lock)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, work_order_id, capability, payload_json, status,
+                        result_json, created_at, resolved_at
+                 FROM lock_requests ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64], row_to_lock)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn list_pending_locks(&self, limit: usize) -> DaemonResult<Vec<LockRequestRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, work_order_id, capability, payload_json, status,
+                    result_json, created_at, resolved_at
+             FROM lock_requests WHERE status = 'pending'
+             ORDER BY created_at ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_lock)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_lock_request(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&Value>,
+    ) -> DaemonResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE lock_requests SET status=?2, result_json=?3, resolved_at=?4 WHERE id=?1",
+            params![
+                id,
+                status,
+                result.map(|v| v.to_string()),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_device_tool_request(
+        &self,
+        device_id: &str,
+        capability: &str,
+        payload: &Value,
+        project_id: Option<&str>,
+        work_order_id: Option<&str>,
+    ) -> DaemonResult<DeviceToolRequest> {
+        let now = Utc::now();
+        let row = DeviceToolRequest {
+            id: Uuid::new_v4().to_string(),
+            device_id: device_id.to_string(),
+            capability: capability.to_string(),
+            payload: payload.clone(),
+            status: DeviceToolStatus::Pending,
+            project_id: project_id.map(|s| s.to_string()),
+            work_order_id: work_order_id.map(|s| s.to_string()),
+            result: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO device_tool_requests(
+                id, device_id, capability, payload_json, status, project_id, work_order_id,
+                result_json, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                row.id,
+                row.device_id,
+                row.capability,
+                row.payload.to_string(),
+                row.status.as_str(),
+                row.project_id,
+                row.work_order_id,
+                Option::<String>::None,
+                row.created_at.to_rfc3339(),
+                row.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(row)
+    }
+
+    pub fn get_device_tool_request(&self, id: &str) -> DaemonResult<Option<DeviceToolRequest>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, device_id, capability, payload_json, status, project_id, work_order_id,
+                    result_json, created_at, updated_at
+             FROM device_tool_requests WHERE id = ?1",
+            params![id],
+            row_to_device_tool,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_pending_device_tools(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> DaemonResult<Vec<DeviceToolRequest>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, capability, payload_json, status, project_id, work_order_id,
+                    result_json, created_at, updated_at
+             FROM device_tool_requests
+             WHERE device_id = ?1 AND status = 'pending'
+             ORDER BY created_at ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![device_id, limit as i64], row_to_device_tool)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_device_tool_request(
+        &self,
+        id: &str,
+        status: DeviceToolStatus,
+        result: Option<&Value>,
+    ) -> DaemonResult<DeviceToolRequest> {
+        let now = Utc::now();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE device_tool_requests SET status=?2, result_json=?3, updated_at=?4 WHERE id=?1",
+            params![
+                id,
+                status.as_str(),
+                result.map(|v| v.to_string()),
+                now.to_rfc3339(),
+            ],
+        )?;
+        drop(conn);
+        self.get_device_tool_request(id)?
+            .ok_or_else(|| DaemonError::NotFound(format!("device tool {id}")))
+    }
+}
+
+fn parse_dt(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    let status: String = r.get(2)?;
+    let complexity: String = r.get(4)?;
+    let budget_json: String = r.get(5)?;
+    let usage_json: String = r.get(6)?;
+    let deliverable_json: Option<String> = r.get(7)?;
+    let context_json: String = r.get(8)?;
+    let created_at: String = r.get(9)?;
+    let updated_at: String = r.get(10)?;
+    Ok(Project {
+        id: r.get(0)?,
+        objective: r.get(1)?,
+        status: ProjectStatus::parse(&status).unwrap_or(ProjectStatus::Active),
+        paused: r.get::<_, i64>(3)? != 0,
+        complexity: ProjectComplexity::parse(&complexity).unwrap_or(ProjectComplexity::Simple),
+        budget: serde_json::from_str(&budget_json).unwrap_or_default(),
+        usage: serde_json::from_str(&usage_json).unwrap_or_default(),
+        deliverable: deliverable_json.and_then(|s| serde_json::from_str(&s).ok()),
+        context: serde_json::from_str(&context_json).unwrap_or(Value::Null),
+        created_at: parse_dt(&created_at),
+        updated_at: parse_dt(&updated_at),
+    })
+}
+
+fn row_to_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectQuestion> {
+    let created_at: String = r.get(5)?;
+    let answered_at: Option<String> = r.get(6)?;
+    Ok(ProjectQuestion {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        prompt: r.get(2)?,
+        context: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+        answer: r.get(4)?,
+        created_at: parse_dt(&created_at),
+        answered_at: answered_at.map(|s| parse_dt(&s)),
+    })
+}
+
+fn row_to_work_order(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkOrder> {
+    let status: String = r.get(11)?;
+    let seat: Option<String> = r.get(10)?;
+    let created_at: String = r.get(19)?;
+    let updated_at: String = r.get(20)?;
+    let review_json: Option<String> = r.get(17)?;
+    Ok(WorkOrder {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        parent_work_order_id: r.get(2)?,
+        objective: r.get(3)?,
+        expected_output: r.get(4)?,
+        context: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+        required_capabilities: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        constraints: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(Value::Null),
+        depends_on: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        acceptance_criteria: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        assignee_seat: seat.as_deref().and_then(Seat::parse),
+        status: WorkOrderStatus::parse(&status).unwrap_or(WorkOrderStatus::Pending),
+        depth: r.get::<_, i64>(12)? as u32,
+        attempts: r.get::<_, i64>(13)? as u32,
+        max_attempts: r.get::<_, i64>(14)? as u32,
+        history: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
+        artifacts: serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or(Value::Null),
+        review: review_json.and_then(|s| serde_json::from_str::<ReviewRecord>(&s).ok()),
+        block_reason: r.get(18)?,
+        created_at: parse_dt(&created_at),
+        updated_at: parse_dt(&updated_at),
+    })
+}
+
+fn row_to_lock(r: &rusqlite::Row<'_>) -> rusqlite::Result<LockRequestRow> {
+    let created_at: String = r.get(7)?;
+    let resolved_at: Option<String> = r.get(8)?;
+    let result_json: Option<String> = r.get(6)?;
+    Ok(LockRequestRow {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        work_order_id: r.get(2)?,
+        capability: r.get(3)?,
+        payload: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+        status: r.get(5)?,
+        created_at: parse_dt(&created_at),
+        resolved_at: resolved_at.map(|s| parse_dt(&s)),
+        result: result_json.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+fn row_to_device_tool(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceToolRequest> {
+    let status: String = r.get(4)?;
+    let created_at: String = r.get(8)?;
+    let updated_at: String = r.get(9)?;
+    let result_json: Option<String> = r.get(7)?;
+    Ok(DeviceToolRequest {
+        id: r.get(0)?,
+        device_id: r.get(1)?,
+        capability: r.get(2)?,
+        payload: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+        status: DeviceToolStatus::parse(&status).unwrap_or(DeviceToolStatus::Pending),
+        project_id: r.get(5)?,
+        work_order_id: r.get(6)?,
+        result: result_json.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: parse_dt(&created_at),
+        updated_at: parse_dt(&updated_at),
+    })
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {

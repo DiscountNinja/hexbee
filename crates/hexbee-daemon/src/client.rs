@@ -120,6 +120,126 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn create_project(&self, objective: &str) -> DaemonResult<Value> {
+        self.post_json(
+            "/v1/projects",
+            &serde_json::json!({ "objective": objective }),
+        )
+        .await
+    }
+
+    pub async fn projects(&self, limit: usize) -> DaemonResult<Value> {
+        self.get(&format!("/v1/projects?limit={limit}")).await
+    }
+
+    pub async fn project(&self, id: &str) -> DaemonResult<Value> {
+        self.get(&format!("/v1/projects/{id}")).await
+    }
+
+    pub async fn pause_project(&self, id: &str) -> DaemonResult<Value> {
+        self.post_json(&format!("/v1/projects/{id}/pause"), &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn continue_project(&self, id: &str) -> DaemonResult<Value> {
+        self.post_json(
+            &format!("/v1/projects/{id}/continue"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn cancel_project(&self, id: &str) -> DaemonResult<Value> {
+        self.post_json(
+            &format!("/v1/projects/{id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn company_tick(&self) -> DaemonResult<Value> {
+        self.post_json("/v1/company/tick", &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn questions(&self, project_id: &str) -> DaemonResult<Value> {
+        self.get(&format!("/v1/projects/{project_id}/questions"))
+            .await
+    }
+
+    pub async fn answer_question(
+        &self,
+        project_id: &str,
+        question_id: &str,
+        answer: &str,
+    ) -> DaemonResult<Value> {
+        self.post_json(
+            &format!("/v1/projects/{project_id}/answer"),
+            &serde_json::json!({ "question_id": question_id, "answer": answer }),
+        )
+        .await
+    }
+
+    pub async fn company_tools(&self) -> DaemonResult<Value> {
+        self.get("/v1/company/tools").await
+    }
+
+    pub async fn locks(&self, limit: usize) -> DaemonResult<Value> {
+        self.get(&format!("/v1/locks?limit={limit}")).await
+    }
+
+    pub async fn approve_lock(&self, id: &str) -> DaemonResult<Value> {
+        self.post_json(&format!("/v1/locks/{id}/approve"), &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn deny_lock(&self, id: &str) -> DaemonResult<Value> {
+        self.post_json(&format!("/v1/locks/{id}/deny"), &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn pending_device_tools(&self, pairing_token: &str) -> DaemonResult<Value> {
+        self.get(&format!(
+            "/v1/devices/tools/pending?pairing_token={pairing_token}"
+        ))
+        .await
+    }
+
+    pub async fn device_tool_result(
+        &self,
+        id: &str,
+        pairing_token: &str,
+        ok: bool,
+        output: Value,
+    ) -> DaemonResult<Value> {
+        self.post_json(
+            &format!("/v1/devices/tools/{id}/result"),
+            &serde_json::json!({
+                "pairing_token": pairing_token,
+                "ok": ok,
+                "output": output,
+            }),
+        )
+        .await
+    }
+
+    pub async fn enqueue_device_tool(
+        &self,
+        device_id: &str,
+        capability: &str,
+        payload: Value,
+    ) -> DaemonResult<Value> {
+        self.post_json(
+            "/v1/devices/tools",
+            &serde_json::json!({
+                "device_id": device_id,
+                "capability": capability,
+                "payload": payload,
+            }),
+        )
+        .await
+    }
+
     pub async fn upload_clip(
         &self,
         pairing_token: &str,

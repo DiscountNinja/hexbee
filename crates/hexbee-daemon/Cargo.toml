@@ -8,6 +8,7 @@ description = "HexBee control-plane daemon: SQLite, scheduler, dispatcher, resul
 
 [dependencies]
 hexbee-core = { workspace = true }
+hexbee-mcp = { workspace = true }
 hexbee-provider = { workspace = true }
 hexbee-store = { workspace = true }
 serde = { workspace = true }

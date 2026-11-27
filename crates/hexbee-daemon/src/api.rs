@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+use crate::company::{CreateProjectRequest, ExecutionBroker, ProjectManager};
+use crate::device_tools::{validate_device_role, DeviceToolBus};
 use crate::doorbell::DoorbellHex;
 use crate::error::DaemonError;
 use crate::gate::DaemonGate;
@@ -26,6 +28,8 @@ pub struct ApiState {
     pub store: Arc<DaemonStore>,
     pub gate: Arc<DaemonGate>,
     pub doorbell: Arc<DoorbellHex>,
+    pub company: Arc<ProjectManager>,
+    pub device_tools: Arc<DeviceToolBus>,
     pub handle: DaemonHandle,
 }
 
@@ -44,6 +48,23 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/doorbell/talk", post(doorbell_talk))
         .route("/v1/doorbell/day-summary", post(day_summary))
         .route("/v1/grants/{capability}", get(get_grant).post(set_grant))
+        .route("/v1/projects", get(list_projects).post(create_project))
+        .route("/v1/projects/{id}", get(get_project))
+        .route("/v1/projects/{id}/pause", post(pause_project))
+        .route("/v1/projects/{id}/continue", post(continue_project))
+        .route("/v1/projects/{id}/cancel", post(cancel_project))
+        .route("/v1/projects/{id}/instructions", post(modify_instructions))
+        .route("/v1/projects/{id}/work-orders", get(list_project_work_orders))
+        .route("/v1/projects/{id}/questions", get(list_project_questions))
+        .route("/v1/projects/{id}/answer", post(answer_project_question))
+        .route("/v1/company/tick", post(company_tick))
+        .route("/v1/company/tools", get(list_company_tools))
+        .route("/v1/locks", get(list_locks))
+        .route("/v1/locks/{id}/approve", post(approve_lock))
+        .route("/v1/locks/{id}/deny", post(deny_lock))
+        .route("/v1/devices/tools/pending", get(pending_device_tools))
+        .route("/v1/devices/tools/{id}/result", post(device_tool_result))
+        .route("/v1/devices/tools", post(enqueue_device_tool))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -57,6 +78,8 @@ async fn status(State(st): State<ApiState>) -> impl IntoResponse {
     let jobs = st.store.list_jobs(20).unwrap_or_default();
     let devices = st.store.list_devices().unwrap_or_default();
     let media_bytes = st.store.total_media_bytes().unwrap_or(0);
+    let projects = st.store.list_projects(10).unwrap_or_default();
+    let pending_locks = st.store.list_pending_locks(10).unwrap_or_default();
     Json(json!({
         "ok": true,
         "data_dir": st.store.data_dir().display().to_string(),
@@ -64,6 +87,8 @@ async fn status(State(st): State<ApiState>) -> impl IntoResponse {
         "recent_jobs": jobs,
         "devices": devices,
         "media_bytes": media_bytes,
+        "recent_projects": projects,
+        "pending_locks": pending_locks,
     }))
 }
 
@@ -172,6 +197,9 @@ fn default_role() -> String {
 
 async fn pair_device(State(st): State<ApiState>, Json(body): Json<PairBody>) -> impl IntoResponse {
     if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    if let Err(e) = validate_device_role(&body.role) {
         return err_response(e);
     }
     let token = Uuid::new_v4().to_string();
@@ -349,6 +377,286 @@ async fn set_grant(
     }
     match st.store.set_grant(&capability, &body.kind) {
         Ok(()) => Json(json!({ "capability": capability, "kind": body.kind })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn create_project(
+    State(st): State<ApiState>,
+    Json(body): Json<CreateProjectRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.create_project(body) {
+        Ok(project) => (StatusCode::CREATED, Json(json!({ "project": project }))).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn list_projects(
+    State(st): State<ApiState>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match st.store.list_projects(q.limit) {
+        Ok(rows) => Json(json!({ "projects": rows })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn get_project(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    match st.store.get_project(&id) {
+        Ok(Some(p)) => {
+            let wos = st.store.list_work_orders(&id).unwrap_or_default();
+            Json(json!({ "project": p, "work_orders": wos })).into_response()
+        }
+        Ok(None) => err_response(DaemonError::NotFound(format!("project {id}"))),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn pause_project(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.pause_project(&id) {
+        Ok(p) => Json(json!({ "project": p })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn continue_project(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.continue_project(&id) {
+        Ok(p) => Json(json!({ "project": p })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn cancel_project(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.cancel_project(&id) {
+        Ok(p) => Json(json!({ "project": p })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct InstructionsBody {
+    note: String,
+}
+
+async fn modify_instructions(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<InstructionsBody>,
+) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.modify_instructions(&id, &body.note) {
+        Ok(p) => Json(json!({ "project": p })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn list_project_work_orders(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.store.list_work_orders(&id) {
+        Ok(rows) => Json(json!({ "work_orders": rows })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn company_tick(State(st): State<ApiState>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.tick() {
+        Ok(n) => Json(json!({ "ticked_projects": n })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn list_company_tools() -> impl IntoResponse {
+    Json(json!({ "tools": ExecutionBroker::catalog() }))
+}
+
+async fn list_locks(
+    State(st): State<ApiState>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match st.store.list_pending_locks(q.limit) {
+        Ok(rows) => Json(json!({ "locks": rows })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn approve_lock(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.broker().approve_lock(&id) {
+        Ok(result) => Json(json!({ "approved": id, "result": result })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn deny_lock(State(st): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st.company.broker().deny_lock(&id) {
+        Ok(result) => Json(json!({ "denied": id, "result": result })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn list_project_questions(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.store.list_questions(&id) {
+        Ok(rows) => Json(json!({ "questions": rows })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    question_id: String,
+    answer: String,
+}
+
+async fn answer_project_question(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<AnswerBody>,
+) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    match st
+        .company
+        .answer_question(&id, &body.question_id, &body.answer)
+    {
+        Ok(p) => Json(json!({ "project": p })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairingQuery {
+    pairing_token: String,
+}
+
+async fn pending_device_tools(
+    State(st): State<ApiState>,
+    Query(q): Query<PairingQuery>,
+) -> impl IntoResponse {
+    match st.device_tools.pending_for_token(&q.pairing_token) {
+        Ok(rows) => Json(json!({ "tools": rows })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceToolResultBody {
+    pairing_token: String,
+    #[serde(default = "default_true")]
+    ok: bool,
+    #[serde(default)]
+    output: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn device_tool_result(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<DeviceToolResultBody>,
+) -> impl IntoResponse {
+    match st
+        .device_tools
+        .complete(&id, &body.pairing_token, body.ok, body.output)
+    {
+        Ok(row) => Json(json!({ "tool": row })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnqueueDeviceToolBody {
+    device_id: String,
+    capability: String,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+}
+
+async fn enqueue_device_tool(
+    State(st): State<ApiState>,
+    Json(body): Json<EnqueueDeviceToolBody>,
+) -> impl IntoResponse {
+    if let Err(e) = st.gate.require("daemon.admin") {
+        return err_response(e);
+    }
+    // Lock-class capabilities still enqueue only after operator unlock path;
+    // for admin enqueue we require grant-or-lock kind present, then create a
+    // lock request when kind is lock so approve remains the release valve.
+    match st.gate.require_grant_or_lock(&body.capability) {
+        Ok("grant") | Ok("program") => {}
+        Ok("lock") => {
+            // Stage lock with exact payload; do not run on device until approved.
+            match st.store.create_lock_request(
+                body.project_id.as_deref(),
+                body.work_order_id.as_deref(),
+                &body.capability,
+                &json!({
+                    "tool_id": format!("device.{}", body.capability.trim_start_matches("device.")),
+                    "device_id": body.device_id,
+                    "arguments": body.payload,
+                    "device_enqueue": true,
+                }),
+            ) {
+                Ok(lock) => {
+                    return (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "lock": lock,
+                            "note": "approve lock to enqueue device tool",
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => return err_response(e),
+            }
+        }
+        Ok(_) | Err(_) => {
+            if let Err(e) = st.gate.require(&body.capability) {
+                return err_response(e);
+            }
+        }
+    }
+    match st.device_tools.enqueue(
+        &body.device_id,
+        &body.capability,
+        body.payload,
+        body.project_id.as_deref(),
+        body.work_order_id.as_deref(),
+    ) {
+        Ok(row) => (StatusCode::CREATED, Json(json!({ "tool": row }))).into_response(),
         Err(e) => err_response(e),
     }
 }
